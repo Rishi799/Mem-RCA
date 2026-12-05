@@ -25,6 +25,7 @@ import pandas as pd
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT / "src"))
 from memrca.openworld.console import ConsoleSession  # noqa: E402
+from memrca.openworld.forensics import incident_forensics  # noqa: E402
 from memrca.propagation.service import PropagationForecaster  # noqa: E402
 from memrca.propagation.telemetry import replay_telemetry  # noqa: E402
 from memrca.openworld.incidents import (RE1_TYPES, cross_suite_incident_set, holdout_type_incident_set,  # noqa: E402
@@ -243,6 +244,12 @@ def make_handler(catalogue: Catalogue, max_sessions: int = 8):
                         forecast = catalogue.forecaster.incident(context["case"], context["system"], context["root"],
                                                                  context["fault"])
                         return self._json({**forecast, "verdict": context["verdict"]})
+                    if self.path == "/api/forensics":
+                        context = session.propagation_context()
+                        if context is None:
+                            return self._json({"error": "no incident yet"}, 400)
+                        # the case name (root, fault) stays on the server
+                        return self._json(incident_forensics(catalogue.raw, context["case"], float(body.get("until_s", 300))))
                     if self.path == "/api/enrol":
                         return self._json({"state": session.enrol(int(body["candidate"]), str(body.get("name", "")))})
             except (KeyError, StopIteration, ValueError) as exc:

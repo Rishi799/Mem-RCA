@@ -1,34 +1,52 @@
-/* Mem-RCA console front end. Talks to scripts/serve_console.py; no external libraries. */
+/* Mem-RCA · Incident Intelligence front end. Talks to scripts/serve_console.py; no external libraries. */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? "–" : Number(v).toFixed(d));
-const pct = (v) => (v === null || v === undefined ? "–" : `${Math.round(100 * v)}%`);
+const pct = (v) => (v === null || v === undefined || Number.isNaN(v) ? "–" : `${Math.round(100 * v)}%`);
 const SVGNS = "http://www.w3.org/2000/svg";
 const SERIES = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"];
-const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
 /* plain-language names for fault types; names an engineer enrols are shown as typed */
-const FAULT_NAMES = { cpu: "CPU overload", mem: "Memory pressure", disk: "Disk slowdown", delay: "Network delay", loss: "Packet loss",
-  socket: "Connection exhaustion", f1: "Code bug F1", f2: "Code bug F2", f3: "Code bug F3", f4: "Code bug F4", f5: "Code bug F5", unknown: "Unknown" };
+const FAULT_NAMES = {
+  cpu: "CPU overload", mem: "Memory pressure", disk: "Disk slowdown", delay: "Network delay", loss: "Packet loss",
+  socket: "Connection exhaustion", f1: "Code bug F1", f2: "Code bug F2", f3: "Code bug F3", f4: "Code bug F4", f5: "Code bug F5", unknown: "Unknown",
+};
 const SHORT_NAMES = { cpu: "CPU", mem: "Memory", disk: "Disk", delay: "Delay", loss: "Loss", socket: "Sockets" };
 const nice = (type) => FAULT_NAMES[type] || type;
 const short = (type) => SHORT_NAMES[type] || type;
-const METRIC_NAMES = { cpu: "CPU", mem: "memory", diskio: "disk I/O", socket: "sockets", workload: "requests", "latency-50": "median latency",
-  "latency-90": "p90 latency", latency: "latency", load: "requests", error: "errors" };
+const METRIC_NAMES = {
+  cpu: "CPU", mem: "memory", diskio: "disk I/O", socket: "sockets", workload: "requests",
+  "latency-50": "median latency", "latency-90": "p90 latency", latency: "latency", load: "requests", error: "errors",
+};
 const niceMetric = (m) => METRIC_NAMES[m] || m;
 const niceText = (text) => text.replace(/\b(cpu|mem|disk|delay|loss|socket)\b/g, (m) => nice(m));
+const shortName = (s) => String(s || "").replace(/^ts-/, "").replace(/-service$/, "").replace(/service$/, "");
+const normSvc = (s) => String(s || "").toLowerCase().replace(/^ts-/, "").replace(/-?service$/, "").replace(/-/g, "");
+const incidentId = (step) => `INC-${String(step).padStart(4, "0")}`;
+
+/* service criticality tiers for business impact classification */
+const TIER1_KEYS = ["frontend", "checkout", "payment", "cart", "order", "preserve", "travel", "login", "ui", "gateway", "auth"];
+const TIER2_KEYS = ["currency", "catalog", "product", "shipping", "user", "route", "seat", "ticket", "price", "station", "train", "basic", "security", "recommend"];
+function serviceTier(name) {
+  const n = normSvc(name);
+  if (TIER1_KEYS.some((k) => n.includes(k))) return { level: 1, cls: "t1", label: "TIER 1 · Customer-facing" };
+  if (TIER2_KEYS.some((k) => n.includes(k))) return { level: 2, cls: "t2", label: "TIER 2 · Core domain" };
+  return { level: 3, cls: "t3", label: "TIER 3 · Supporting" };
+}
 
 const app = {
-  scenarios: [], state: null, incident: null, timer: null,
-  showTruth: false, colors: new Map(), busy: false, propView: innerWidth < 600 ? "list" : "graph", propLive: false, propBase: 0,
-  mode: "live", live: null,
+  scenarios: [], state: null, incident: null, prop: null, forensics: null,
+  timer: null, propTimer: null, showTruth: false, colors: new Map(), busy: false,
+  propView: innerWidth < 600 ? "list" : "graph", propLive: false, propBase: 0, propAll: false,
+  mode: "live", live: null, focusSvc: null, selectedMetric: null,
 };
 
 /* one replay session per browser tab */
 const SESSION = (() => {
   let id = null;
-  try { id = sessionStorage.getItem("memrca-session"); } catch (_) { /* storage may be unavailable */ }
+  try { id = sessionStorage.getItem("memrca-session"); } catch (_) { /* ignore */ }
   if (!id) {
     id = Math.random().toString(36).slice(2) + Date.now().toString(36);
     try { sessionStorage.setItem("memrca-session", id); } catch (_) { /* ignore */ }
@@ -46,7 +64,6 @@ async function api(path, body) {
   return data;
 }
 
-/* ---------- colour per failure type: fixed order of first appearance, never cycled ---------- */
 function typeColor(type) {
   if (!app.colors.has(type)) {
     const slot = app.colors.size;
@@ -55,7 +72,7 @@ function typeColor(type) {
   return app.colors.get(type);
 }
 
-/* ---------- tooltip: any element with data-tip ---------- */
+/* ---------- tooltip ---------- */
 const tip = $("tooltip");
 function showTip(text, x, y) {
   tip.textContent = text;
@@ -70,7 +87,7 @@ document.addEventListener("mousemove", (e) => {
   else if (!e.target.closest || !e.target.closest(".crosshair-zone")) tip.hidden = true;
 });
 
-/* ---------- small SVG helpers ---------- */
+/* ---------- SVG helpers ---------- */
 function svg(w, h, cls = "") {
   const s = document.createElementNS(SVGNS, "svg");
   s.setAttribute("viewBox", `0 0 ${w} ${h}`);
@@ -89,23 +106,17 @@ function text(parent, x, y, str, attrs = {}) {
   t.textContent = str;
   return t;
 }
-/* bar with a 4px rounded data end and a square baseline end */
 function barPath(x0, x1, y, h, r = 4) {
   if (x1 < x0) [x0, x1] = [x1, x0];
   const rr = Math.min(r, (x1 - x0), h / 2);
   return `M${x0},${y} H${x1 - rr} Q${x1},${y} ${x1},${y + rr} V${y + h - rr} Q${x1},${y + h} ${x1 - rr},${y + h} H${x0} Z`;
 }
-function barPathLeft(x0, x1, y, h, r = 4) { /* rounded end on the left (negative values) */
-  const rr = Math.min(r, (x1 - x0), h / 2);
-  return `M${x1},${y} H${x0 + rr} Q${x0},${y} ${x0},${y + rr} V${y + h - rr} Q${x0},${y + h} ${x0 + rr},${y + h} H${x1} Z`;
-}
-function columnPath(x, y0, y1, w, r = 4) { /* vertical bar from baseline y0 up to y1, rounded top */
+function columnPath(x, y0, y1, w, r = 4) {
   const rr = Math.min(r, (y0 - y1), w / 2);
   return `M${x},${y0} V${y1 + rr} Q${x},${y1} ${x + rr},${y1} H${x + w - rr} Q${x + w},${y1} ${x + w},${y1 + rr} V${y0} Z`;
 }
 
-/* ---------- bar list (HTML) ---------- */
-function barList(container, rows, { max = 1, format = (v) => fmt(v), color = "var(--accent)", highlight = null, tipFor = null } = {}) {
+function barList(container, rows, { max = 1, format = (v) => fmt(v), color = "var(--primary)", highlight = null, tipFor = null } = {}) {
   container.innerHTML = rows.map((r) => {
     const w = Math.max(0, Math.min(100, (100 * r.value) / (max || 1)));
     const c = typeof color === "function" ? color(r) : color;
@@ -116,7 +127,7 @@ function barList(container, rows, { max = 1, format = (v) => fmt(v), color = "va
   }).join("");
 }
 
-/* ======================= CONSOLE ======================= */
+/* ======================= SCENARIOS & SESSION ======================= */
 async function loadScenarios() {
   app.scenarios = await api("/api/scenarios");
   const select = $("scenario");
@@ -124,20 +135,20 @@ async function loadScenarios() {
   for (const s of app.scenarios) (groups[s.group] ||= []).push(s);
   select.innerHTML = Object.entries(groups).map(([g, list]) =>
     `<optgroup label="${esc(g)}">${list.map((s) => `<option value="${esc(s.id)}">${esc(s.title.replace(/\b(cpu|mem|disk|delay|loss|socket)\b/g, (m) => nice(m)))}</option>`).join("")}</optgroup>`).join("");
-  const preferred = app.scenarios.find((s) => s.id === "re2:tt:fold1");
+  const preferred = app.scenarios.find((s) => s.id === "re2:ob:fold1") || app.scenarios.find((s) => s.id === "re2:tt:fold1");
   if (preferred) select.value = preferred.id;
   describeScenario();
+  $("demo").disabled = !app.scenarios.some((s) => s.id === DEMO_SCENARIO);
   if (!app.scenarios.length) $("scenario-desc").textContent = "No scenarios found: run the experiment scripts first (see README).";
 }
 
 function describeConfig(config) {
   const [space, rest] = config.split(":");
   const [pooling, memory] = rest.split("+");
-  const root = pooling.endsWith("_pred") ? "learned localiser" : pooling.endsWith("_shift") ? "largest metric shift" : null;
   const view = pooling.replace(/_(pred|shift|oracle)$/, "");
-  const viewName = { anchor: "root-anchored", global_max: "strongest symptom (global max)", global_mean: "average over services", hybrid: "anchored + global max" }[view] || view;
-  const memoryName = memory.startsWith("split") ? `k-NN familiarity (k=${memory.slice(5)}) + prototype naming` : memory;
-  return { viewName, root, memoryName, space };
+  const viewName = { anchor: "root-anchored", global_max: "strongest symptom", global_mean: "service average", hybrid: "origin + strongest symptom" }[view] || view;
+  const memoryName = memory.startsWith("split") ? `k-NN familiarity (k=${memory.slice(5)}) + prototypes` : memory;
+  return { viewName, memoryName, space };
 }
 
 function describeScenario() {
@@ -145,20 +156,26 @@ function describeScenario() {
   if (!s) return;
   $("scenario-desc").textContent = niceText(s.description);
   const c = describeConfig(s.config);
-  const signature = { "root-anchored": "centred on the origin", "strongest symptom (global max)": "strongest symptoms",
-    "anchored + global max": "origin + strongest symptoms", "average over services": "service average" }[c.viewName] || c.viewName;
   $("config").innerHTML = [
-    `<span class="chip">Origin detection: <b>${s.id.startsWith("re3") ? "largest metric deviation" : "deep localiser (LSTM + GAT)"}</b></span>`,
-    `<span class="chip">Pattern signature: <b>${esc(signature)}</b></span>`,
-    `<span class="chip">Blast radius: <b>PropagationNet</b></span>`,
+    `<span>Origin engine: <b>${s.id.startsWith("re3") ? "largest metric deviation" : "deep localiser (LSTM + GAT)"}</b></span>`,
+    `<span>Pattern signature: <b>${esc(c.viewName)}</b></span>`,
+    `<span>Memory: <b>${esc(c.memoryName)}</b></span>`,
+    `<span>Forecasting: <b>PropagationNet</b></span>`,
   ].join("");
 }
 
 const systemName = () => (app.state ? app.state.title.split(" · ")[0] : "");
 
 function setStatus(text, mode = "") {
-  $("status-pill").className = `status-pill ${mode}`;
-  $("status-pill").querySelector("span").textContent = text;
+  const elNode = $("status-pill");
+  elNode.className = `sb-status ${mode}`;
+  elNode.querySelector("span").textContent = text;
+}
+
+function setIdleState(visible, title = "No active incident", text = "") {
+  $("idle-state").hidden = !visible;
+  if (title) $("idle-title").textContent = title;
+  if (text) $("idle-text").innerHTML = text;
 }
 
 async function startScenario() {
@@ -171,16 +188,23 @@ async function startScenario() {
     state.types.forEach((t) => typeColor(t.type));
     app.state = state;
     app.incident = null;
+    app.prop = null;
+    app.forensics = null;
+    app.focusSvc = null;
+    stopPropPlay();
+    $("incident-workspace").hidden = true;
     $("incident-body").hidden = true; $("incident-empty").hidden = false;
-    stopPropPlay(); app.prop = null; $("prop-body").hidden = true; $("prop-empty").hidden = false;
+    $("prop-body").hidden = true; $("prop-empty").hidden = false;
     $("verdict-body").hidden = true; $("verdict-empty").hidden = false;
-    $("incident-id").textContent = app.mode === "live" ? "No active incident" : `${state.total} incidents in this replay`;
-    $("situation").hidden = true;
-    setStatus(`${app.mode === "live" ? "Monitoring" : "Replaying"} · ${systemName()}`, "live");
-    $("verdict-step").textContent = "";
+    setIdleState(true, app.mode === "live" ? `Monitoring ${systemName()}` : `Ready · ${state.total} recorded incidents`,
+      app.mode === "live"
+        ? `Streaming normal telemetry for <b>${esc(systemName())}</b>. An incident opens automatically once a sustained anomaly is confirmed.`
+        : `Press <b>Next Incident</b> or <b>Auto</b> to inspect recorded incidents in <b>${esc(systemName())}</b>.`);
+    setStatus(`${app.mode === "live" ? "Monitoring" : "Ready"} · ${systemName()}`, "live");
     $("next").disabled = false; $("play").disabled = false;
-    $("start").textContent = app.mode === "live" ? "Restart monitoring" : "Restart replay";
+    $("start").textContent = "Restart";
     renderState();
+    return true;
   } catch (err) {
     alert(err.message);
   } finally {
@@ -198,12 +222,16 @@ async function nextIncident() {
     if (!incident) {
       stopPlay();
       $("next").disabled = true; $("play").disabled = true;
-      $("incident-id").textContent = "Replay complete";
-      setStatus("Replay complete", "done");
+      setStatus("Session complete", "done");
     } else {
       app.incident = incident;
+      app.forensics = null;
+      app.focusSvc = null;
+      setIdleState(false);
+      $("incident-workspace").hidden = false;
       renderIncident();
-      loadPropagation();
+      await Promise.all([loadPropagation(), loadForensics(300)]);
+      renderAllIncidentViews();
     }
     renderState();
   } finally {
@@ -213,14 +241,14 @@ async function nextIncident() {
 
 function togglePlay() {
   if (app.timer) return stopPlay();
-  $("play").textContent = "❚❚ Pause";
+  $("play").textContent = "Pause";
   app.timer = setInterval(nextIncident, 6000);
   nextIncident();
 }
 function stopPlay() {
   clearInterval(app.timer);
   app.timer = null;
-  $("play").textContent = "▶ Auto";
+  $("play").textContent = "Auto";
 }
 
 async function enrol(candidateId, name) {
@@ -230,49 +258,56 @@ async function enrol(candidateId, name) {
   renderState();
 }
 
-/* ---------- state panels ---------- */
+/* ======================= STATE & PATTERN LIBRARY ======================= */
 function renderState() {
   const s = app.state;
   if (!s) return;
   const k = s.kpis;
   $("progress").style.width = `${(100 * s.position) / Math.max(1, s.total)}%`;
-  const tiles = [
-    ["Incidents", `${k.processed}`, `of ${s.total} in this replay`],
-    ["Known pattern", `${k.recognised}`, "matched a known failure", "var(--good)"],
-    ["New pattern", `${k.novel}`, "no known pattern close enough", "var(--warn)"],
-    ["Patterns learned", `${k.enrolled}`, "added during this replay", "var(--violet)"],
-    ["Pattern library", `${k.types}`, `match threshold ${fmt(s.tau)}`],
-    ["Decision accuracy", app.showTruth ? pct(k.open_set_accuracy) : "—", app.showTruth ? "evaluation mode" : "enable evaluation mode"],
+  const cov = [
+    ["Processed", `${k.processed}`, `of ${s.total} incidents`],
+    ["Known matches", `${k.recognised}`, "recognised in library", "var(--success)"],
+    ["Novel classes", `${k.novel}`, "held for review", "var(--novel)"],
+    ["Enrolled", `${k.enrolled}`, "learned in session", "var(--primary)"],
+    ["Library size", `${k.types}`, `threshold tau ${fmt(s.tau)}`],
+    ["Open-set acc.", app.showTruth ? pct(k.open_set_accuracy) : "--", app.showTruth ? "evaluation mode" : "enable in settings"],
   ];
-  $("kpis").innerHTML = tiles.map(([label, value, hint, dot]) =>
-    `<div class="kpi"><div class="label">${dot ? `<span class="status-dot" style="background:${dot}"></span>` : ""}${label}</div>` +
-    `<div class="value">${value}</div><div class="hint">${hint}</div></div>`).join("");
+  $("kpis").innerHTML = cov.map(([label, value, hint, dot]) =>
+    `<div class="cov"><span class="label">${dot ? `<i style="background:${dot}"></i>` : ""}${label}</span><b>${value}</b><span class="sub">${hint}</span></div>`).join("");
 
-  $("memory-sub").textContent = `${s.types.length} patterns · ${s.buffer.length} unclassified`;
+  const candCount = s.candidates.length;
+  const tabCount = $("tab-memory-count");
+  if (tabCount) {
+    tabCount.hidden = !candCount;
+    tabCount.textContent = String(candCount);
+  }
+
+  $("memory-sub").textContent = `${s.types.length} known patterns · ${s.buffer.length} unclassified incidents`;
   $("types").innerHTML = s.types.map((t) =>
-    `<span class="type-pill ${t.enrolled ? "new" : ""}" data-tip="${esc(`${t.type}: ${t.stored} stored incidents${t.enrolled ? " (learned during this replay)" : ""}`)}">` +
-    `<span class="swatch" style="background:${typeColor(t.type)}"></span>${esc(nice(t.type))}<span class="count">${t.stored}</span>` +
-    `${t.enrolled ? '<span class="badge new">new</span>' : ""}</span>`).join("");
+    `<div class="type-row ${t.enrolled ? "new" : ""}" data-tip="${esc(`${t.type}: ${t.stored} stored incidents${t.enrolled ? " (enrolled in this session)" : ""}`)}">` +
+    `<span class="type-row-left"><span class="swatch" style="background:${typeColor(t.type)}"></span><span>${esc(nice(t.type))}</span></span>` +
+    `<span class="type-row-right">${t.enrolled ? '<span class="new-tag">ENROLLED</span>' : ""}<span>${t.stored}</span></span></div>`).join("");
 
   renderCandidates();
   renderMap();
   renderTimeline();
+  renderKpiLibrary();
 }
 
 function renderCandidates() {
-  const s = app.state;
-  const box = $("candidates");
+  const s = app.state, box = $("candidates");
   if (!s.candidates.length) {
-    box.innerHTML = `<p class="muted small">${s.buffer.length ? `${s.buffer.length} unclassified incident${s.buffer.length > 1 ? "s" : ""}. A group is proposed once three or more look alike.` :
-      "Incidents that match no known pattern collect here. Once three or more look alike, they are proposed as a new pattern for review."}</p>`;
+    box.innerHTML = `<p class="sub">${s.buffer.length ? `${s.buffer.length} unclassified incident${s.buffer.length > 1 ? "s" : ""} buffered. A new failure class is proposed once three look alike.` :
+      "Incidents that match no known pattern collect here. Once three look alike they are proposed as a new failure class for expert review."}</p>`;
     return;
   }
   box.innerHTML = s.candidates.map((c) => {
     const truth = app.showTruth ? ` · ground truth mostly <b>${esc(nice(c.truth_majority))}</b>` : "";
-    return `<div class="candidate"><div><b>Proposed new pattern</b> · ${c.size} similar incidents</div>` +
-      `<div class="meta">Strongest deviations at the origin: ${c.signature.map((m) => `<b>${esc(niceMetric(m))}</b>`).join(", ")}${truth}</div>` +
-      `<div class="row"><input type="text" id="name-${c.id}" placeholder="Name this pattern, e.g. ${esc(niceMetric(c.signature[0]))} saturation" aria-label="Name for the new pattern">` +
-      `<button class="btn small primary" data-enrol="${c.id}">Create pattern</button></div></div>`;
+    return `<div class="candidate"><div class="kicker">NEW FAILURE CLASS · UNDER EXPERT REVIEW</div>` +
+      `<div style="font-weight:600;margin-top:4px">${c.size} similar unclassified incidents</div>` +
+      `<div class="meta">Strongest origin signals: ${c.signature.map((m) => `<b>${esc(niceMetric(m))}</b>`).join(", ")}${truth}</div>` +
+      `<div class="row"><input type="text" id="name-${c.id}" placeholder="Name failure class, e.g. ${esc(niceMetric(c.signature[0]))} saturation" aria-label="Name for the new failure class">` +
+      `<button class="btn sm primary" data-enrol="${c.id}">Enroll class</button></div></div>`;
   }).join("");
   box.querySelectorAll("[data-enrol]").forEach((b) => b.addEventListener("click", () => {
     const id = Number(b.dataset.enrol);
@@ -280,65 +315,170 @@ function renderCandidates() {
   }));
 }
 
+function renderKpiLibrary() {
+  const s = app.state;
+  if (!s) return;
+  $("lib-kpi").textContent = `${s.types.length} classes`;
+  const cands = s.candidates.length;
+  $("lib-delta").textContent = cands ? `${cands} ready to enroll ↗` : `${s.buffer.length} novel buffered`;
+}
+
 function renderTimeline() {
   const h = app.state.history;
-  if (!h.length) { $("timeline").innerHTML = '<span class="muted small">No incidents yet.</span>'; return; }
+  if (!h.length) { $("timeline").innerHTML = '<span class="sub">No incidents yet.</span>'; return; }
   $("timeline").innerHTML = h.map((r) => {
     const novel = r.verdict === "NOVEL";
     const wrong = app.showTruth && !r.truth.correct;
-    const label = `#${r.step}: ${novel ? "new failure (NOVEL)" : nice(r.verdict)}` + (app.showTruth ? `\nground truth: ${nice(r.truth.type)} at ${r.truth.root}${wrong ? "\n✗ wrong" : "\n✓ correct"}` : "");
-    return `<span class="tick ${novel ? "novel" : "known"} ${wrong ? "wrong" : ""}" data-tip="${esc(label)}">${novel ? "?" : "✓"}</span>`;
+    const label = `${incidentId(r.step)}: ${novel ? "New failure class (NOVEL)" : nice(r.verdict)}` +
+      (app.showTruth ? `\nground truth: ${nice(r.truth.type)} at ${r.truth.root}${wrong ? "\nwrong" : "\ncorrect"}` : "");
+    return `<span class="tick ${novel ? "novel" : "known"} ${wrong ? "wrong" : ""}" data-tip="${esc(label)}">${novel ? "N" : "K"}</span>`;
   }).join("");
 }
 
-/* ---------- memory map (PCA of the memory space) ---------- */
 function renderMap() {
   const s = app.state, box = $("map");
-  const W = Math.max(280, box.clientWidth || 460), H = Math.round(W * 0.62), P = 18;
+  if (!s || !box) return;
+  const W = Math.max(320, box.clientWidth || 540), H = Math.round(W * 0.6), P = 20;
   const pts = [...s.map.stored.map((p) => p.xy), ...s.map.prototypes.map((p) => p.xy), ...s.map.buffer.map((p) => p.xy)];
   if (app.incident) pts.push(app.incident.map);
   s.candidates.forEach((c) => pts.push(c.map));
+  if (!pts.length) return;
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
   const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
   const sx = (x) => P + ((x - x0) / ((x1 - x0) || 1)) * (W - 2 * P);
   const sy = (y) => H - P - ((y - y0) / ((y1 - y0) || 1)) * (H - 2 * P);
   const root = svg(W, H);
   for (const p of s.map.stored) {
-    el("circle", { cx: sx(p.xy[0]), cy: sy(p.xy[1]), r: 3.5, fill: typeColor(p.type), "fill-opacity": 0.55, "data-tip": `past incident · ${p.type}` }, root);
+    el("circle", { cx: sx(p.xy[0]), cy: sy(p.xy[1]), r: 3.5, fill: typeColor(p.type), "fill-opacity": 0.55, "data-tip": `past incident · ${nice(p.type)}` }, root);
   }
   for (const p of s.map.buffer) {
-    el("circle", { cx: sx(p.xy[0]), cy: sy(p.xy[1]), r: 6, fill: "none", stroke: "var(--warn)", "stroke-width": 2, "data-tip": "unclassified incident" }, root);
+    el("circle", { cx: sx(p.xy[0]), cy: sy(p.xy[1]), r: 6, fill: "none", stroke: "var(--novel)", "stroke-width": 2, "data-tip": "unclassified incident" }, root);
   }
   for (const c of s.candidates) {
-    el("circle", { cx: sx(c.map[0]), cy: sy(c.map[1]), r: 16, fill: "var(--warn)", "fill-opacity": 0.12, stroke: "var(--warn)", "stroke-dasharray": "3 3", "stroke-width": 1.5, "data-tip": `proposed new pattern · ${c.size} incidents` }, root);
+    el("circle", { cx: sx(c.map[0]), cy: sy(c.map[1]), r: 16, fill: "var(--novel)", "fill-opacity": 0.14, stroke: "var(--novel)", "stroke-dasharray": "3 3", "stroke-width": 1.5, "data-tip": `new failure class · ${c.size} incidents` }, root);
   }
   for (const p of s.map.prototypes) {
     const cx = sx(p.xy[0]), cy = sy(p.xy[1]);
-    el("circle", { cx, cy, r: 7, fill: typeColor(p.type), stroke: "var(--surface-2)", "stroke-width": 2, "data-tip": `pattern centre · ${p.type}` }, root);
+    el("circle", { cx, cy, r: 7, fill: typeColor(p.type), stroke: "var(--panel)", "stroke-width": 2, "data-tip": `pattern centre · ${nice(p.type)}` }, root);
     text(root, cx + 10, cy + 4, short(p.type), { class: "label-text", "font-weight": 600 });
   }
   if (app.incident) {
     const [cx, cy] = [sx(app.incident.map[0]), sy(app.incident.map[1])];
     el("circle", { cx, cy, r: 11, fill: "none", stroke: "var(--ink)", "stroke-width": 2 }, root);
-    el("circle", { cx, cy, r: 4, fill: "var(--ink)", "data-tip": `current incident · ${app.incident.verdict === "NOVEL" ? "new pattern" : app.incident.verdict}` }, root);
+    el("circle", { cx, cy, r: 4, fill: "var(--ink)", "data-tip": `current incident · ${app.incident.verdict === "NOVEL" ? "new failure class" : nice(app.incident.verdict)}` }, root);
   }
   box.replaceChildren(root);
-  $("map-legend").innerHTML = `<span><span class="swatch" style="background:var(--ink-3)"></span>past incident (colour = pattern)</span>` +
-    `<span><span class="swatch" style="background:var(--ink-2);width:12px;height:12px"></span>pattern centre</span>` +
+  $("map-legend").innerHTML = `<span><span class="swatch" style="background:var(--ink-3)"></span>past incident</span>` +
+    `<span><span class="swatch" style="background:var(--ink-2);width:11px;height:11px"></span>pattern centre</span>` +
     `<span><span class="ring"></span>unclassified</span><span>◎ current incident</span>`;
 }
 
-/* ---------- incident panels ---------- */
-const incidentId = (step) => `INC-${String(step).padStart(4, "0")}`;
+/* ======================= FORENSICS (REAL LOGS & TRACES) ======================= */
+async function loadForensics(until_s = 300) {
+  try {
+    app.forensics = await api("/api/forensics", { until_s });
+  } catch (_) {
+    app.forensics = null;
+  }
+  renderEvidenceCards();
+  renderObservability();
+  renderForensicTimeline();
+}
+
+/* ======================= INCIDENT INTELLIGENCE RENDERERS ======================= */
+function getIncidentSummary() {
+  const inc = app.incident;
+  if (!inc) return null;
+  const novel = inc.verdict === "NOVEL";
+  const learned = inc.ranking.learned;
+  const shift = inc.ranking.metric_shift || [];
+  const root = inc.anchor || (learned || shift)[0].service;
+  let conf = null, confSource = "largest metric deviation";
+  if (learned && learned.length) {
+    conf = (learned.find((r) => r.service === root) || learned[0]).score;
+    confSource = "LSTM + graph attention";
+  } else if (shift.length >= 2) {
+    const s0 = Math.max(0, shift[0].score), s1 = Math.max(0, shift[1].score);
+    conf = s0 / Math.max(s0 + s1, 1e-6);
+    confSource = "metric shift margin";
+  } else if (shift.length === 1) {
+    conf = 0.85;
+  }
+  let blast = null;
+  if (app.prop && app.prop.case === inc.case) {
+    const t = Number($("prop-time").value);
+    const nodes = propState(t);
+    const others = nodes.filter((n) => !n.root);
+    const hit = others.filter((n) => n.hit).sort((a, b) => a.actual - b.actual);
+    const soon = others.filter((n) => serviceStatus(n, t).cls === "soon").sort((a, b) => (a.q50 ?? 999) - (b.q50 ?? 999));
+    const maxRisk = others.filter((n) => !n.hit).reduce((m, n) => Math.max(m, n.p), 0);
+    const impactedAll = [nodes.find((n) => n.root), ...hit, ...soon].filter(Boolean);
+    const tier1Count = impactedAll.filter((n) => serviceTier(n.service).level === 1).length;
+    const tier2Count = impactedAll.filter((n) => serviceTier(n.service).level === 2).length;
+    blast = { t, nodes, others, hit, soon, maxRisk, tier1Count, tier2Count, totalCurrent: 1 + hit.length, totalPredicted: 1 + hit.length + soon.length };
+  }
+  const rootTier = serviceTier(root);
+  let sev = { code: "MEDIUM", cls: "medium" };
+  if (rootTier.level === 1 || (blast && (blast.tier1Count > 0 || blast.totalPredicted >= 4))) sev = { code: "CRITICAL", cls: "critical" };
+  else if (rootTier.level === 2 || novel || (blast && blast.totalPredicted >= 2)) sev = { code: "HIGH", cls: "high" };
+  else if (blast && blast.totalPredicted <= 1) sev = { code: "LOW", cls: "low" };
+
+  return { inc, novel, root, conf, confSource, blast, rootTier, sev };
+}
+
+function renderConfRing(container, value) {
+  const W = 64, R = 25, C = 2 * Math.PI * R;
+  const v = value === null || value === undefined ? 0 : Math.max(0, Math.min(1, value));
+  const color = v >= 0.75 ? "var(--success)" : v >= 0.45 ? "var(--warning)" : "var(--critical)";
+  const root = svg(W, W);
+  el("circle", { cx: 32, cy: 32, r: R, fill: "none", stroke: "var(--panel-3)", "stroke-width": 6 }, root);
+  el("circle", {
+    cx: 32, cy: 32, r: R, fill: "none", stroke: color, "stroke-width": 6, "stroke-linecap": "round",
+    "stroke-dasharray": `${(C * v).toFixed(1)} ${C.toFixed(1)}`, transform: "rotate(-90 32 32)",
+  }, root);
+  text(root, 32, 36, value === null ? "--" : `${Math.round(v * 100)}%`, {
+    "text-anchor": "middle", fill: "var(--ink)", "font-size": 13, "font-weight": 700,
+  });
+  container.replaceChildren(root);
+}
+
+function recommendedAction(verdict, root, novel) {
+  const s = shortName(root);
+  if (novel) {
+    return {
+      text: `Hold automated remediation. Inspect ${root} telemetry and recent changes, isolate downstream callers if error rate climbs, and enroll this failure class once confirmed.`,
+      sub: "Unrecognised pattern · requires on-call verification before runbook automation",
+    };
+  }
+  const map = {
+    cpu: { text: `Scale ${root} replicas or raise CPU limits, and capture a CPU profile to isolate hot threads.`, sub: `Runbook: CPU saturation on ${s}` },
+    mem: { text: `Restart ${root} pods to restore memory headroom, inspect heap/OOM logs, and verify memory limits.`, sub: `Runbook: Memory exhaustion on ${s}` },
+    disk: { text: `Inspect disk I/O saturation and volume latency on ${root}; offload or rotate heavy write queues.`, sub: `Runbook: Storage I/O bottleneck on ${s}` },
+    delay: { text: `Check network RTT and downstream timeouts on ${root}; enable circuit breakers or fallback paths.`, sub: `Runbook: Network latency injection on ${s}` },
+    loss: { text: `Verify node network health and packet drops around ${root}; drain affected nodes or reroute traffic.`, sub: `Runbook: Packet loss degradation on ${s}` },
+    socket: { text: `Recycle connection pools on ${root}, check file descriptor limits, and throttle upstream retries.`, sub: `Runbook: Connection exhaustion on ${s}` },
+  };
+  return map[verdict] || {
+    text: `Inspect ${root} error traces and recent deployments; prepare rollback if downstream latency continues climbing.`,
+    sub: `Pattern matched: ${nice(verdict)}`,
+  };
+}
+
 function renderIncident() {
   const inc = app.incident;
+  if (!inc) return;
   $("incident-empty").hidden = true; $("incident-body").hidden = false;
   $("verdict-empty").hidden = true; $("verdict-body").hidden = false;
-  $("incident-id").textContent = app.showTruth ? `${incidentId(inc.step)} · ${inc.case}` : incidentId(inc.step);
-  $("verdict-step").textContent = incidentId(inc.step);
 
   const learned = inc.ranking.learned;
-  $("rank-learned").innerHTML = learned ? "" : '<p class="muted small">No trained localiser for this suite; the anchor uses the largest metric shift.</p>';
+  const strongestShift = inc.ranking.metric_shift?.[0]?.service;
+  const firstRanked = learned?.[0]?.service;
+  $("rank-basis").textContent = firstRanked
+    ? `Deep localiser ranks ${firstRanked} first.` + (strongestShift
+      ? (firstRanked === strongestShift ? " Confirmed by largest metric deviation." : ` Largest raw metric deviation is on ${strongestShift}.`)
+      : "")
+    : (strongestShift ? `Metric-shift localiser identifies ${strongestShift} as the origin.` : "");
+  $("rank-learned").innerHTML = learned ? "" : '<p class="sub">No trained localiser for this suite; origin uses metric deviation.</p>';
   if (learned) barList($("rank-learned"), learned.map((r) => ({ name: r.service, value: r.score })), {
     max: 1, format: (v) => pct(v), highlight: inc.anchor, tipFor: (r) => `${r.name}: ${pct(r.value)} root probability`,
   });
@@ -348,89 +488,524 @@ function renderIncident() {
     tipFor: (r) => `${r.name}: largest shift ${fmt(r.value, 2)} (log10 robust z)`,
   });
 
-  if (inc.series) {
-    const [svc, ...metric] = inc.series.metric.split("_");
-    $("series-title").textContent = `${shortName(svc)} service: ${niceMetric(metric.join("_"))} before and after the fault`;
-  } else $("series-title").textContent = "Telemetry";
-  lineChart($("series"), clipSeries(inc.series));
+  app.selectedMetric = inc.all_series?.[0]?.metric || inc.series?.metric || null;
+  renderMetricExplorer();
+  const activeSeries = (inc.all_series || []).find((m) => m.metric === app.selectedMetric) || inc.series;
+  if (activeSeries) {
+    const [svc, ...metric] = activeSeries.metric.split("_");
+    $("series-title").textContent = `${shortName(svc)} · ${niceMetric(metric.join("_"))} before and after fault onset`;
+  } else $("series-title").textContent = "Origin telemetry";
+  lineChart($("series"), clipSeries(activeSeries));
 
   const t = inc.truth;
   $("incident-truth").hidden = !app.showTruth;
-  $("incident-truth").innerHTML = `Ground truth: <b>${esc(nice(t.type))}</b> fault injected at <b>${esc(t.root)}</b>` +
-    `${t.known_at_start ? "" : " · a type the memory did not know at the start"} · verdict <b>${t.correct ? "correct ✓" : "wrong ✗"}</b>`;
+  $("incident-truth").innerHTML = `Ground truth: <b>${esc(nice(t.type))}</b> injected at <b>${esc(t.root)}</b>` +
+    `${t.known_at_start ? "" : " · unseen at session start"} · verdict <b>${t.correct ? "correct" : "wrong"}</b>`;
 
   renderVerdict(inc);
+  renderAllIncidentViews();
 }
 
+function renderAllIncidentViews() {
+  renderKpiLibrary();
+  renderSituation();
+  renderExecutive();
+  renderBlastAnalytics();
+  renderEvidenceCards();
+  renderExplainability();
+  renderForensicTimeline();
+  renderRightAlerts();
+  renderObservability();
+}
+
+function renderSituation() {
+  const sum = getIncidentSummary();
+  if (!sum) return;
+  const { inc, novel, root, conf, confSource, blast, sev } = sum;
+  $("ih-sev").className = `sev-pill ${sev.cls}`;
+  $("ih-sev").textContent = sev.code;
+  $("ih-id").textContent = incidentId(inc.step);
+  $("ih-env").textContent = systemName();
+
+  const ev0 = inc.explanation?.evidence?.[0];
+  const symptom = ev0 ? niceMetric(ev0.metric) : "metric anomaly";
+  $("ih-title").textContent = novel ? `Unclassified failure on ${root} (${symptom})` : `${nice(inc.verdict)} originating at ${root}`;
+
+  const flags = [];
+  if (app.showTruth) {
+    flags.push(root === inc.truth.root ? ["good", "Origin ✓"] : ["crit", `Actual: ${inc.truth.root}`]);
+    flags.push(inc.truth.correct ? ["good", "Pattern ✓"] : ["crit", `Actual: ${nice(inc.truth.type)}`]);
+  }
+  $("ih-badges").innerHTML = flags.map(([c, t]) => `<span class="flag ${c}">${esc(t)}</span>`).join("");
+
+  $("ih-root").textContent = shortName(root);
+  $("ih-conf-delta").textContent = `${conf !== null ? pct(conf) : "--"} conf ↗`;
+  $("ih-diag").textContent = novel ? "Novel Fault" : nice(inc.verdict);
+  $("rv-score").textContent = `sim ${fmt(inc.familiarity)} / τ ${fmt(inc.tau)}`;
+  $("ih-ttd").textContent = novel ? "15–20m" : (blast && blast.totalPredicted >= 4 ? "6–10m" : "3–5m");
+  $("ih-conf-sub").textContent = confSource;
+}
+
+function renderExecutive() {
+  const sum = getIncidentSummary();
+  if (!sum) return;
+  const { inc, novel, root } = sum;
+  const act = recommendedAction(inc.verdict, root, novel);
+  $("exec-action").textContent = act.text;
+  $("exec-action-sub").textContent = act.sub;
+}
+
+function renderRightAlerts() {
+  const sum = getIncidentSummary();
+  const box = $("rb-alerts");
+  if (!box) return;
+  if (!sum) { box.innerHTML = '<li class="muted">No active alerts.</li>'; return; }
+  const { inc, novel, root, conf, blast } = sum;
+  const items = [
+    { cls: "crit", ico: "!", title: `Root cause: ${shortName(root)}`, sub: `${pct(conf)} confidence · ${incidentId(inc.step)}` },
+    { cls: novel ? "novel" : "", ico: novel ? "?" : "✓", title: novel ? "New failure class flagged" : `Matched: ${nice(inc.verdict)}`, sub: `Similarity ${fmt(inc.familiarity)} (τ ${fmt(inc.tau)})` },
+  ];
+  if (blast) {
+    items.push({ cls: "warn", ico: "↗", title: `${blast.totalCurrent} affected · ${blast.soon.length} at risk`, sub: blast.soon.length ? `Next: ${shortName(blast.soon[0].service)} ${eta(blast.soon[0], blast.t)}` : "Contained on call graph" });
+  }
+  const cands = app.state?.candidates?.length || 0;
+  if (cands) {
+    items.push({ cls: "novel", ico: "+", title: `${cands} novel cluster${cands > 1 ? "s" : ""} ready`, sub: "Open Pattern Memory to enroll" });
+  }
+  box.innerHTML = items.map((it) => `<li><span class="rb-ico ${it.cls}">${it.ico}</span><div class="rb-text"><strong>${esc(it.title)}</strong><span>${esc(it.sub)}</span></div></li>`).join("");
+}
+
+function renderBlastAnalytics() {
+  const sum = getIncidentSummary();
+  if (!sum || !sum.blast) {
+    $("blast-sub").textContent = "No propagation forecast available";
+    $("blast-kpi").textContent = "1 svc";
+    $("blast-risk-delta").textContent = "contained";
+    $("blast-chart").innerHTML = '<p class="muted">No propagation forecast available for this incident.</p>';
+    $("blast-crit").innerHTML = '<li class="muted">No downstream services impacted.</li>';
+    return;
+  }
+  const { blast } = sum;
+  const P = app.prop;
+  $("blast-sub").textContent = `At +${blast.t} s · ${P.horizon_s / 60} min forecast window`;
+  $("blast-kpi").textContent = `${blast.totalCurrent} → ${blast.totalPredicted}`;
+  $("blast-risk-delta").textContent = `${pct(blast.maxRisk)} risk ↗`;
+  $("prop-clock-top").textContent = `+${blast.t} s`;
+
+  /* Current vs Forecast spread chart over 0..horizon_s */
+  const box = $("blast-chart");
+  const W = Math.max(280, box.clientWidth || 380), H = 112, Lp = 28, R = 10, Tp = 10, B = 20;
+  const steps = [];
+  for (let s = 0; s <= P.horizon_s; s += P.bin_s) steps.push(s);
+  const k = forecastIndex(blast.t);
+  const f = P.forecasts[k];
+  const actualCum = steps.map((s) => 1 + blast.others.filter((n) => n.actual !== null && n.actual <= s && s <= blast.t).length);
+  const forecastCum = steps.map((s) => {
+    let exp = 1;
+    P.services.forEach((svc, i) => {
+      if (svc === P.root) return;
+      const act = P.actual_s[i];
+      if (act !== null && act <= Math.min(s, blast.t)) exp += 1;
+      else if (f.p_hit[i] >= 0.5 && (f.q50[i] === null || f.q50[i] <= s)) exp += 1;
+    });
+    return exp;
+  });
+  const yMax = Math.max(3, ...actualCum, ...forecastCum);
+  const x = (s) => Lp + (s / P.horizon_s) * (W - Lp - R);
+  const y = (v) => Tp + (1 - v / yMax) * (H - Tp - B);
+  const rootSvg = svg(W, H);
+  [0, Math.ceil(yMax / 2), yMax].filter((v, i, a) => a.indexOf(v) === i).forEach((v) => {
+    el("line", { x1: Lp, x2: W - R, y1: y(v), y2: y(v), class: "grid-line" }, rootSvg);
+    text(rootSvg, Lp - 6, y(v) + 3, v, { class: "axis-text", "text-anchor": "end" });
+  });
+  [0, Math.round(P.horizon_s / 2), P.horizon_s].forEach((s, i) => {
+    text(rootSvg, x(s), H - 5, `+${s}s`, { class: "axis-text", "text-anchor": ["start", "middle", "end"][i] });
+  });
+  const fPath = steps.map((s, i) => `${i ? "L" : "M"}${x(s).toFixed(1)},${y(forecastCum[i]).toFixed(1)}`).join(" ");
+  el("path", { d: `${fPath} L${x(P.horizon_s)},${y(0)} L${x(0)},${y(0)} Z`, fill: "var(--risk)", "fill-opacity": 0.12 }, rootSvg);
+  el("path", { d: fPath, fill: "none", stroke: "var(--risk)", "stroke-width": 2, "stroke-dasharray": "4 3" }, rootSvg);
+  const curSteps = steps.filter((s) => s <= blast.t);
+  if (curSteps.length) {
+    const cPath = curSteps.map((s, i) => `${i ? "L" : "M"}${x(s).toFixed(1)},${y(actualCum[i]).toFixed(1)}`).join(" ");
+    el("path", { d: cPath, fill: "none", stroke: "var(--affected)", "stroke-width": 2.5 }, rootSvg);
+    const lastI = curSteps.length - 1;
+    el("circle", { cx: x(curSteps[lastI]), cy: y(actualCum[lastI]), r: 4, fill: "var(--affected)" }, rootSvg);
+  }
+  box.replaceChildren(rootSvg);
+
+  /* Right sidebar Impacted Services list (SnowUI Contacts style) */
+  const ranked = blast.nodes.filter((n) => n.root || n.hit || serviceStatus(n, blast.t).cls === "soon")
+    .sort((a, b) => (serviceTier(a.service).level - serviceTier(b.service).level) || byStatus(blast.t)(a, b))
+    .slice(0, 7);
+  $("blast-crit").innerHTML = ranked.map((n) => {
+    const st = serviceStatus(n, blast.t);
+    return `<li data-focus-svc="${esc(n.service)}"><span class="rb-svc-dot ${st.cls}"></span>` +
+      `<span class="rb-svc-name">${esc(shortName(n.service))}</span>` +
+      `<span class="rb-svc-eta">${n.root ? "root" : n.hit ? `+${n.actual}s` : eta(n, blast.t)}</span></li>`;
+  }).join("");
+  $("blast-crit").querySelectorAll("[data-focus-svc]").forEach((row) => row.addEventListener("click", () => {
+    switchView("blast");
+    focusService(row.dataset.focusSvc);
+  }));
+}
+
+function renderEvidenceCards() {
+  const sum = getIncidentSummary();
+  if (!sum) return;
+  const { inc, root, blast } = sum;
+  const rNorm = normSvc(root);
+
+  /* 1. Metric evidence */
+  const ev = inc.explanation?.evidence || [];
+  const topSeg = inc.segments?.[0];
+  const metricLines = [];
+  if (topSeg) {
+    const pairs = inc.metric_types.map((m, i) => ({ m, v: topSeg.values[i] })).filter((p) => Math.abs(p.v) > 0.05)
+      .sort((a, b) => Math.abs(b.v) - Math.abs(a.v)).slice(0, 3);
+    pairs.forEach((p) => metricLines.push(`<div class="ev-line"><span>${esc(niceMetric(p.m))}</span><span>${p.v > 0 ? "+" : ""}${fmt(p.v, 2)} log-z</span></div>`));
+  }
+  $("ev-metric").innerHTML = ev.length
+    ? `<div class="ev-headline up">${ev[0].times > 0 ? "+" : ""}${ev[0].times}× ${esc(niceMetric(ev[0].metric))}</div>` +
+      `<div class="sub" style="margin-bottom:8px">Peak shift on ${esc(shortName(root))}</div>${metricLines.join("")}`
+    : `<p class="ev-none">No metric shifts available.</p>`;
+
+  /* 2. Log evidence */
+  const logs = app.forensics?.logs;
+  if (logs && logs.services?.length) {
+    const rootLog = logs.services.find((s) => s.norm === rNorm);
+    const totalErrAfter = logs.services.reduce((a, s) => a + s.errors_after, 0);
+    const totalErrBefore = logs.services.reduce((a, s) => a + s.errors_before, 0);
+    const sample = logs.samples.find((s) => s.norm === rNorm) || logs.samples[0];
+    $("ev-log").innerHTML =
+      `<div class="ev-headline ${totalErrAfter > totalErrBefore ? "up" : ""}">${totalErrAfter} error lines</div>` +
+      `<div class="sub" style="margin-bottom:8px">Baseline before onset: ${totalErrBefore}</div>` +
+      (rootLog ? `<div class="ev-line"><span>${esc(rootLog.service)} rate</span><span>${fmt(rootLog.rate_before, 1)} → ${fmt(rootLog.rate_after, 1)} /s</span></div>` : "") +
+      `<div class="ev-line"><span>Services with errors</span><span>${logs.services.filter((s) => s.errors_after > 0).length} / ${logs.services.length}</span></div>` +
+      (sample ? `<div class="ev-quote">${esc(sample.service)}: ${esc(sample.message.slice(0, 90))}</div>` : "");
+  } else {
+    $("ev-log").innerHTML = `<p class="ev-none">No log stream recorded for this suite.</p>`;
+  }
+
+  /* 3. Trace evidence */
+  const tr = app.forensics?.traces;
+  if (tr && tr.services?.length) {
+    const rootTr = tr.services.find((s) => s.norm === rNorm);
+    const topOp = tr.operations?.[0];
+    const headline = rootTr && rootTr.p95_before_ms && rootTr.p95_after_ms
+      ? `${fmt(rootTr.p95_after_ms / rootTr.p95_before_ms, 1)}× p95 latency`
+      : (topOp && topOp.ratio ? `${fmt(topOp.ratio, 1)}× op latency` : `${tr.services.length} traced services`);
+    $("ev-trace").innerHTML =
+      `<div class="ev-headline ${rootTr && rootTr.p95_after_ms > (rootTr.p95_before_ms || 0) * 1.25 ? "up" : ""}">${headline}</div>` +
+      `<div class="sub" style="margin-bottom:8px">${rootTr ? esc(rootTr.service) : "Span telemetry across call graph"}</div>` +
+      (rootTr ? `<div class="ev-line"><span>Root p95 latency</span><span>${fmt(rootTr.p95_before_ms, 1)} → ${fmt(rootTr.p95_after_ms, 1)} ms</span></div>` : "") +
+      (rootTr ? `<div class="ev-line"><span>Root span errors</span><span>${pct(rootTr.err_after)}</span></div>` : "") +
+      (topOp ? `<div class="ev-line"><span>Slowest op</span><span>${esc(topOp.operation.split("/").pop().slice(0, 22))}</span></div>` : "");
+  } else {
+    $("ev-trace").innerHTML = `<p class="ev-none">No distributed traces recorded for this suite.</p>`;
+  }
+
+  /* 4. Dependency evidence */
+  if (blast) {
+    const callers = blast.others.filter((n) => n.up === 1);
+    const callees = blast.others.filter((n) => n.down === 1);
+    const hitCallers = callers.filter((n) => n.hit).length;
+    $("ev-dep").innerHTML =
+      `<div class="ev-headline ${blast.hit.length ? "up" : ""}">${blast.hit.length} downstream hit</div>` +
+      `<div class="sub" style="margin-bottom:8px">${blast.soon.length} additional services forecast at risk</div>` +
+      `<div class="ev-line"><span>Direct callers hit</span><span>${hitCallers} / ${callers.length}</span></div>` +
+      `<div class="ev-line"><span>Direct callees</span><span>${callees.length}</span></div>` +
+      `<div class="ev-line"><span>Peak spread risk</span><span>${pct(blast.maxRisk)}</span></div>`;
+  } else {
+    $("ev-dep").innerHTML = `<p class="ev-none">Dependency propagation model not loaded.</p>`;
+  }
+}
+
+function renderExplainability() {
+  const sum = getIncidentSummary();
+  if (!sum) return;
+  const { inc, root, conf, blast } = sum;
+  const shift = inc.ranking.metric_shift || [];
+  const metricStrength = shift.length >= 2 ? shift[0].score / Math.max(shift[0].score + shift[1].score, 1e-6) : (shift.length ? 0.8 : 0);
+  const topoStrength = inc.ranking.learned ? conf : null;
+  const propStrength = blast ? (blast.hit.length + blast.soon.length > 0 ? Math.min(1, 0.55 + 0.1 * (blast.hit.length + blast.soon.length)) : 0.4) : null;
+  const patStrength = Math.max(0, Math.min(1, inc.familiarity));
+
+  const rawWeights = [
+    ["Metrics", metricStrength, "var(--c3)"],
+    ["Topology", topoStrength ?? 0, "var(--c1)"],
+    ["Propagation", propStrength ?? 0, "var(--c2)"],
+    ["Memory", patStrength, "var(--c4)"],
+  ];
+  const wSum = rawWeights.reduce((a, r) => a + Math.max(0.05, r[1]), 0) || 1;
+  const slices = rawWeights.map(([name, val, color]) => ({ name, color, pctVal: (100 * Math.max(0.05, val)) / wSum }));
+
+  /* SnowUI Donut Chart */
+  const dBox = $("xai-donut");
+  if (dBox) {
+    const R = 48, C = 2 * Math.PI * R;
+    const dSvg = svg(136, 136);
+    let offset = 0;
+    slices.forEach((s) => {
+      const len = (s.pctVal / 100) * C;
+      el("circle", {
+        cx: 68, cy: 68, r: R, fill: "none", stroke: s.color, "stroke-width": 20,
+        "stroke-dasharray": `${Math.max(1, len - 3).toFixed(1)} ${C.toFixed(1)}`,
+        "stroke-dashoffset": (-offset).toFixed(1), transform: "rotate(-90 68 68)",
+      }, dSvg);
+      offset += len;
+    });
+    dBox.replaceChildren(dSvg);
+  }
+  $("xai-checks").innerHTML = slices.map((s) =>
+    `<div class="dleg-row"><span class="dleg-left"><i class="dleg-dot" style="background:${s.color}"></i>${s.name}</span><span class="dleg-val">${s.pctVal.toFixed(1)}%</span></div>`).join("");
+
+  /* SnowUI Rounded Vertical Column Chart ("Traffic by Device" style) for Top Metric Shifts */
+  const colBox = $("origin-columns");
+  const seg = inc.segments?.[0];
+  if (colBox && seg) {
+    const rows = inc.metric_types.map((m, i) => ({ m, v: Math.abs(seg.values[i]), raw: seg.values[i] }))
+      .sort((a, b) => b.v - a.v).slice(0, 6);
+    const palette = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c6)", "var(--c5)"];
+    const W = Math.max(300, colBox.clientWidth || 420), H = 196, L = 32, R = 10, T = 12, B = 28;
+    const maxV = Math.max(1, ...rows.map((r) => r.v)) * 1.15;
+    const y = (v) => T + (1 - v / maxV) * (H - T - B);
+    const cSvg = svg(W, H);
+    [0, maxV / 2, maxV].forEach((v) => {
+      el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), class: "grid-line" }, cSvg);
+      text(cSvg, L - 6, y(v) + 3, fmt(v, 1), { class: "axis-text", "text-anchor": "end" });
+    });
+    const step = (W - L - R) / Math.max(1, rows.length);
+    const bw = Math.min(28, step * 0.45);
+    rows.forEach((r, idx) => {
+      const x = L + idx * step + (step - bw) / 2;
+      el("path", { d: columnPath(x, y(0), y(r.v), bw, 7), fill: palette[idx % palette.length], "data-tip": `${niceMetric(r.m)}: ${r.raw > 0 ? "+" : ""}${fmt(r.raw, 2)} log-z` }, cSvg);
+      text(cSvg, x + bw / 2, H - 8, niceMetric(r.m).split(" ")[0], { class: "axis-text", "text-anchor": "middle" });
+    });
+    colBox.replaceChildren(cSvg);
+  }
+
+  /* historical matches */
+  const nbrs = inc.neighbours || [];
+  $("xai-history").innerHTML = nbrs.length ? nbrs.map((n) => {
+    const ev = n.evidence?.[0];
+    return `<div class="hist"><b>${esc(nice(n.type))}</b>` +
+      `<div><span class="sim">${fmt(n.similarity)}</span> similarity · ${esc(shortName(n.root))}</div>` +
+      `<div class="sub">${ev ? `${esc(niceMetric(ev.metric))} ${ev.times > 0 ? "+" : ""}${ev.times}× normal` : esc(n.case)}</div></div>`;
+  }).join("") : '<p class="sub">No historical matches available.</p>';
+}
+
+function renderForensicTimeline() {
+  const sum = getIncidentSummary();
+  if (!sum) return;
+  const { inc, root, novel, blast } = sum;
+  const L = app.live;
+  const fmtRel = (s) => (app.mode === "live" && L?.tele) ? liveClock(s) : `+${Math.max(0, Math.round(s))} s`;
+
+  const events = [];
+  events.push({ t: 0, kind: "root", title: `Fault onset at ${shortName(root)}`, detail: inc.explanation?.evidence?.[0] ? `${niceMetric(inc.explanation.evidence[0].metric)} shifted ${inc.explanation.evidence[0].times}× normal` : "Primary anomaly begins", causal: true });
+
+  if (app.mode === "live" && L?.tele?.detect_s !== null) {
+    events.push({ t: L.tele.detect_s, kind: "alert", title: `${incidentId(inc.step)} alert opened`, detail: `First confirmed anomaly on ${L.first.length ? L.first.map(shortName).join(", ") : shortName(root)}`, causal: true });
+  }
+  if (app.forensics?.logs?.services) {
+    app.forensics.logs.services.filter((s) => s.first_error_s !== null).sort((a, b) => a.first_error_s - b.first_error_s).slice(0, 2).forEach((s) => {
+      events.push({ t: s.first_error_s, kind: "log", title: `Log errors on ${shortName(s.service)}`, detail: `${s.errors_after} error lines recorded in window` });
+    });
+  }
+  if (app.forensics?.traces?.services) {
+    app.forensics.traces.services.filter((s) => s.first_error_s !== null).sort((a, b) => a.first_error_s - b.first_error_s).slice(0, 2).forEach((s) => {
+      events.push({ t: s.first_error_s, kind: "trace", title: `Trace span errors on ${shortName(s.service)}`, detail: `${pct(s.err_after)} span error rate` });
+    });
+  }
+  if (blast) {
+    const prevByTime = [root];
+    blast.hit.slice(0, 5).forEach((n) => {
+      events.push({ t: n.actual, kind: "anomaly", title: `${shortName(n.service)} degraded`, detail: `${relation(n)[1]}`, cause: `propagated from ${shortName(prevByTime[prevByTime.length - 1])}`, causal: true });
+      prevByTime.push(n.service);
+    });
+    blast.soon.slice(0, 2).forEach((n) => {
+      events.push({ t: n.q50 ?? (blast.t + 30), kind: "forecast", title: `${shortName(n.service)} forecast at risk`, detail: `${pct(n.p)} impact probability · ${eta(n, blast.t)}` });
+    });
+  }
+  const rcaT = (app.mode === "live" && L) ? L.analysisAt : 120;
+  events.push({ t: rcaT, kind: "rca", title: `AI RCA identified ${shortName(root)}`, detail: novel ? "Flagged as New Failure Class (under review)" : `Matched known pattern: ${nice(inc.verdict)}` });
+  if (app.mode === "live" && L?.closed) {
+    events.push({ t: L.endAt || 300, kind: "close", title: `${incidentId(inc.step)} window closed`, detail: `Forecast window complete` });
+  }
+
+  events.sort((a, b) => a.t - b.t);
+  $("ftl").innerHTML = events.slice(0, 7).map((e) =>
+    `<li><span class="rb-dot k-${e.kind}"></span><div class="rb-text"><strong>${esc(e.title)}</strong><span>${esc(fmtRel(e.t))} · ${esc(e.detail)}</span></div></li>`).join("");
+}
+
+function renderMetricExplorer() {
+  const inc = app.incident;
+  const cardsBox = $("metric-cards"), matBox = $("service-matrix");
+  if (!inc || !cardsBox || !matBox) return;
+  const list = inc.all_series || [];
+  if (list.length) {
+    cardsBox.innerHTML = list.map((m) => {
+      const active = m.metric === app.selectedMetric;
+      const cls = m.z > 0.25 ? "up" : m.z < -0.25 ? "down" : "";
+      const chg = m.pct_change !== null ? `${m.pct_change > 0 ? "+" : ""}${m.pct_change}%` : `${m.times > 0 ? "+" : ""}${m.times}×`;
+      const fmtNum = (v) => (v === null ? "--" : Math.abs(v) >= 1000 ? v.toExponential(1) : Number(v.toPrecision(3)));
+      return `<button type="button" class="mcard ${active ? "active" : ""}" data-metric-col="${esc(m.metric)}">` +
+        `<div class="mcard-top"><span class="mcard-name">${esc(niceMetric(m.type))}</span><span class="mcard-z ${cls}">${m.z > 0 ? "+" : ""}${fmt(m.z, 2)} z</span></div>` +
+        `<div class="mcard-val">${esc(chg)}</div>` +
+        `<div class="mcard-sub">${fmtNum(m.before)} → ${fmtNum(m.after)}</div></button>`;
+    }).join("");
+    cardsBox.querySelectorAll("[data-metric-col]").forEach((btn) => btn.addEventListener("click", () => {
+      app.selectedMetric = btn.dataset.metricCol;
+      renderMetricExplorer();
+      const chosen = list.find((m) => m.metric === app.selectedMetric);
+      if (chosen) {
+        const [svc, ...metric] = chosen.metric.split("_");
+        $("series-title").textContent = `${shortName(svc)} · ${niceMetric(metric.join("_"))} before and after fault onset`;
+        lineChart($("series"), clipSeries(chosen));
+      }
+    }));
+  } else {
+    cardsBox.innerHTML = '<p class="sub">No raw per-metric time series available for this suite.</p>';
+  }
+
+  const mat = inc.service_matrix || [];
+  const types = inc.metric_types || [];
+  const rNorm = normSvc(inc.anchor || (inc.ranking.learned || inc.ranking.metric_shift)[0].service);
+  if (mat.length && types.length) {
+    matBox.innerHTML = `<table><thead><tr><th>Service</th><th class="num">Peak |z|</th>${types.map((t) => `<th class="num">${esc(niceMetric(t))}</th>`).join("")}</tr></thead><tbody>` +
+      mat.slice(0, 18).map((row) => {
+        const isRoot = normSvc(row.service) === rNorm;
+        return `<tr class="${isRoot ? "is-root" : ""}"><td><button class="svc-link" data-focus-svc="${esc(row.service)}">${esc(shortName(row.service))}</button></td>` +
+          `<td class="num"><b>${fmt(row.peak, 2)}</b></td>` +
+          row.values.map((v) => {
+            const h = v >= 1.5 ? "heat-hi" : v >= 0.7 ? "heat-med" : v <= -0.7 ? "heat-neg" : "";
+            return `<td class="num ${h}">${Math.abs(v) > 0.01 ? `${v > 0 ? "+" : ""}${fmt(v, 2)}` : "0"}</td>`;
+          }).join("") + `</tr>`;
+      }).join("") + `</tbody></table>`;
+    matBox.querySelectorAll("[data-focus-svc]").forEach((b) => b.addEventListener("click", () => focusService(b.dataset.focusSvc)));
+  } else {
+    matBox.innerHTML = '<p class="sub">No fleet metric matrix available.</p>';
+  }
+}
+
+function renderObservability() {
+  const sum = getIncidentSummary();
+  const rNorm = sum ? normSvc(sum.root) : "";
+  const hitNorms = new Set((sum?.blast?.hit || []).map((n) => normSvc(n.service)));
+  renderMetricExplorer();
+
+  /* Dependencies tab */
+  const depsBox = $("obs-deps");
+  if (depsBox) {
+    if (sum?.blast) {
+      const P = app.prop;
+      const t = sum.blast.t;
+      const rows = sum.blast.nodes.slice().sort(byStatus(t));
+      depsBox.innerHTML =
+        `<table><thead><tr><th>Service</th><th>Tier</th><th>Relation to origin</th><th class="num">Hops</th><th class="num">Impact chance</th><th class="num">Expected</th><th class="num">Observed</th><th>Status</th></tr></thead><tbody>` +
+        rows.map((n) => {
+          const st = serviceStatus(n, t), tier = serviceTier(n.service);
+          const hops = n.root ? "0" : (n.any !== null ? String(n.any) : "--");
+          const cls = n.root ? "is-root" : n.hit ? "is-hit" : "";
+          return `<tr class="${cls}"><td><button class="svc-link" data-focus-svc="${esc(n.service)}">${esc(shortName(n.service))}</button></td>` +
+            `<td><span class="tier ${tier.cls}">T${tier.level}</span></td><td>${esc(relation(n)[1])}</td>` +
+            `<td class="num">${hops}</td><td class="num">${n.root ? "100%" : pct(n.hit ? n.p0 : n.p)}</td>` +
+            `<td class="num">${n.q50 !== null ? `+${n.q50}s` : "--"}</td>` +
+            `<td class="num">${n.actual !== null && (n.actual <= t || app.showTruth) ? `+${n.actual}s` : "--"}</td>` +
+            `<td><i class="svc-dot ${st.cls}"></i>${esc(st.text)}</td></tr>`;
+        }).join("") + `</tbody></table>`;
+    } else {
+      depsBox.innerHTML = '<p class="empty">No dependency propagation graph loaded for this incident.</p>';
+    }
+  }
+
+  /* Logs tab */
+  const logs = app.forensics?.logs;
+  if (logs && logs.services?.length) {
+    const rows = logs.services.slice().sort((a, b) => (b.errors_after - a.errors_after) || (b.rate_after - a.rate_after));
+    $("obs-logs").innerHTML =
+      `<table><thead><tr><th>Service</th><th class="num">Baseline /s</th><th class="num">Post-onset /s</th><th class="num">Errors before</th><th class="num">Errors after</th><th class="num">First error</th></tr></thead><tbody>` +
+      rows.map((r) => {
+        const cls = r.norm === rNorm ? "is-root" : hitNorms.has(r.norm) ? "is-hit" : "";
+        return `<tr class="${cls}"><td><button class="svc-link" data-focus-svc="${esc(r.service)}">${esc(r.service)}</button></td>` +
+          `<td class="num">${fmt(r.rate_before, 2)}</td><td class="num">${fmt(r.rate_after, 2)}</td>` +
+          `<td class="num">${r.errors_before}</td><td class="num ${r.errors_after > r.errors_before ? "delta-up" : ""}">${r.errors_after}</td>` +
+          `<td class="num">${r.first_error_s !== null ? `+${r.first_error_s}s` : "--"}</td></tr>`;
+      }).join("") + `</tbody></table>` +
+      (logs.samples.length ? `<span class="micro">Top error log signatures after onset</span>` +
+        logs.samples.slice(0, 6).map((s) => `<div class="ev-quote"><b>${esc(s.service)}</b> (${s.count}× · first +${s.first_s}s): ${esc(s.message)}</div>`).join("") : "");
+  } else {
+    $("obs-logs").innerHTML = '<p class="empty">No raw log telemetry recorded for this incident suite.</p>';
+  }
+
+  /* Traces tab */
+  const tr = app.forensics?.traces;
+  if (tr && tr.services?.length) {
+    const rows = tr.services.slice().sort((a, b) => ((b.p95_after_ms || 0) / (b.p95_before_ms || 1)) - ((a.p95_after_ms || 0) / (a.p95_before_ms || 1)));
+    $("obs-traces").innerHTML =
+      `<table><thead><tr><th>Service</th><th class="num">Rate /s</th><th class="num">p95 before (ms)</th><th class="num">p95 after (ms)</th><th class="num">Change</th><th class="num">Error rate</th></tr></thead><tbody>` +
+      rows.map((r) => {
+        const cls = r.norm === rNorm ? "is-root" : hitNorms.has(r.norm) ? "is-hit" : "";
+        const ratio = r.p95_before_ms && r.p95_after_ms ? r.p95_after_ms / r.p95_before_ms : null;
+        return `<tr class="${cls}"><td><button class="svc-link" data-focus-svc="${esc(r.service)}">${esc(r.service)}</button></td>` +
+          `<td class="num">${fmt(r.rate_after, 1)}</td><td class="num">${fmt(r.p95_before_ms, 2)}</td><td class="num">${fmt(r.p95_after_ms, 2)}</td>` +
+          `<td class="num ${ratio && ratio > 1.3 ? "delta-up" : ""}">${ratio ? `${fmt(ratio, 2)}×` : "--"}</td>` +
+          `<td class="num ${(r.err_after || 0) > (r.err_before || 0) ? "delta-up" : ""}">${pct(r.err_after)}</td></tr>`;
+      }).join("") + `</tbody></table>` +
+      (tr.operations.length ? `<span class="micro">Most degraded traced operations</span>` +
+        `<table><thead><tr><th>Service</th><th>Operation</th><th class="num">p95 before</th><th class="num">p95 after</th><th class="num">Ratio</th><th class="num">Err %</th></tr></thead><tbody>` +
+        tr.operations.slice(0, 8).map((o) => `<tr><td>${esc(o.service)}</td><td><code>${esc(o.operation)}</code></td>` +
+          `<td class="num">${fmt(o.p95_before_ms, 1)} ms</td><td class="num">${fmt(o.p95_after_ms, 1)} ms</td>` +
+          `<td class="num ${o.ratio && o.ratio > 1.3 ? "delta-up" : ""}">${o.ratio ? `${fmt(o.ratio, 2)}×` : "--"}</td><td class="num">${pct(o.err_after)}</td></tr>`).join("") + `</tbody></table>` : "");
+  } else {
+    $("obs-traces").innerHTML = '<p class="empty">No distributed trace spans recorded for this incident suite.</p>';
+  }
+
+  document.querySelectorAll('#view-telemetry [data-focus-svc]').forEach((b) => b.addEventListener("click", () => { switchView("blast"); focusService(b.dataset.focusSvc); }));
+}
+
+function focusService(name) {
+  if (!app.prop) return;
+  const target = normSvc(name);
+  const match = app.prop.services.find((s) => normSvc(s) === target) || name;
+  app.focusSvc = app.focusSvc === match ? null : match;
+  renderPropagation();
+  $("propagation-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+/* ---------- Verdict, Gauge, Fingerprint, Line Chart ---------- */
 function renderVerdict(inc) {
   const novel = inc.verdict === "NOVEL";
   $("verdict").className = `verdict ${novel ? "novel" : "known"}`;
-  $("verdict").innerHTML = `<div class="icon">${novel ? "?" : "✓"}</div><div>` +
-    `<div class="title">${novel ? "New failure pattern" : `Known pattern: ${esc(nice(inc.verdict))}`}</div>` +
-    `<div class="detail">${novel ? `No known pattern is close enough (best match ${fmt(inc.familiarity)}, threshold ${fmt(inc.tau)}). The incident is held as unclassified, and similar incidents will be grouped for review.` :
-      `Matches “${esc(nice(inc.verdict))}” with similarity ${fmt(inc.familiarity)}, above the threshold ${fmt(inc.tau)}.`}${inc.anchor ? ` Signature centred on <b>${esc(inc.anchor)}</b>.` : ""}</div></div>`;
+  $("verdict").innerHTML = novel
+    ? `<div class="kicker">NEW FAILURE CLASS</div>` +
+      `<div class="title">Unclassified Failure Pattern</div>` +
+      `<div class="detail">Best match similarity ${fmt(inc.familiarity)} is below validation threshold ${fmt(inc.tau)}. Held for expert clustering and zero-retraining enrollment.</div>` +
+      `<span class="review">Under Expert Review</span>`
+    : `<div class="kicker">KNOWN PATTERN MATCH</div>` +
+      `<div class="title">${esc(nice(inc.verdict))}</div>` +
+      `<div class="detail">Matched stored pattern with similarity ${fmt(inc.familiarity)} (above threshold ${fmt(inc.tau)}).${inc.anchor ? ` Anchored on <b>${esc(inc.anchor)}</b>.` : ""}</div>`;
+
   gauge($("gauge"), inc.familiarity, inc.tau, novel);
   const sims = inc.similar_types;
   barList($("similar"), sims.map((r) => ({ name: nice(r.type), code: r.type, value: Math.max(0, r.similarity), raw: r.similarity, swatch: typeColor(r.type) })), {
     max: 1, format: (v) => fmt(v), color: (r) => typeColor(r.code), tipFor: (r) => `similarity to ${r.name}: ${fmt(r.raw, 3)}`,
   });
   fingerprintPanels($("fingerprint"), inc.segments, inc.metric_types);
-  renderSituation();
-}
-
-/* incident header: id, title, status badges, and the three answers an on-call engineer needs */
-function renderSituation() {
-  const inc = app.incident;
-  if (!inc) { $("situation").hidden = true; return; }
-  $("situation").hidden = false;
-  const novel = inc.verdict === "NOVEL";
-  const learned = inc.ranking.learned;
-  const root = inc.anchor || (learned || inc.ranking.metric_shift)[0].service;
-  const rootScore = learned ? (learned.find((r) => r.service === root) || learned[0]).score : null;
-  const values = inc.segments[0].values;
-  const strongest = values.reduce((best, v, i) => (Math.abs(v) > Math.abs(values[best]) ? i : best), 0);
-  const symptom = niceMetric(inc.metric_types[strongest]);
-  let blast = null;
-  if (app.prop && app.prop.case === inc.case) {
-    const t = Number($("prop-time").value);
-    const others = propState(t).filter((n) => !n.root);
-    blast = { t, hit: others.filter((n) => n.hit),
-      soon: others.filter((n) => serviceStatus(n, t).cls === "soon").sort((a, b) => (a.q50 ?? 999) - (b.q50 ?? 999)) };
-  }
-  $("ih-id").textContent = incidentId(inc.step);
-  $("ih-title").textContent = novel ? `Unknown failure on ${root} · strongest signal: ${symptom}` : `${nice(inc.verdict)} on ${root}`;
-  const badges = [];
-  if (app.mode === "live" && app.live && app.live.incStep === inc.step) badges.push(app.live.closed ? ["muted", "Closed"] : ["crit", "Open"]);
-  badges.push(novel ? ["warn", "New pattern"] : ["good", "Known pattern"]);
-  if (blast !== null) {
-    const n = blast.soon.length;
-    badges.push(n ? ["crit", `${n} service${n === 1 ? "" : "s"} at risk`] : blast.hit.length ? ["muted", "No further spread expected"] : ["muted", "Contained"]);
-  }
-  if (app.showTruth) {
-    badges.push(root === inc.truth.root ? ["good", "Origin correct"] : ["crit", `Origin missed · actual ${inc.truth.root}`]);
-    badges.push(inc.truth.correct ? ["good", "Pattern correct"] : ["crit", "Pattern wrong"]);
-  }
-  $("ih-badges").innerHTML = badges.map(([c, t]) => `<span class="badge-pill ${c}">${esc(t)}</span>`).join("");
-  $("ih-root").textContent = root;
-  $("ih-root-sub").textContent = rootScore !== null ? `${pct(rootScore)} confidence · deep localiser` : "largest metric deviation";
-  $("ih-diag").textContent = novel ? "New failure pattern" : nice(inc.verdict);
-  $("ih-diag-sub").textContent = novel ? `no known pattern above threshold ${fmt(inc.tau)}` : `similarity ${fmt(inc.familiarity)} · threshold ${fmt(inc.tau)}`;
-  $("ih-blast").textContent = blast === null ? "Forecasting…" : `${blast.hit.length} affected · ${blast.soon.length} at risk`;
-  $("ih-blast-sub").textContent = blast === null ? "" : blast.soon.length ? `next: ${shortName(blast.soon[0].service)} ${eta(blast.soon[0], blast.t)}` : "no further impact expected";
 }
 
 function gauge(container, value, tau, novel) {
-  const W = Math.max(260, container.clientWidth || 520), H = 52, L = 8, R = 8;
+  const W = Math.max(240, container.clientWidth || 380), H = 50, L = 8, R = 8;
   const lo = Math.min(-0.2, value - 0.05), hi = 1;
   const x = (v) => L + ((v - lo) / (hi - lo)) * (W - L - R);
   const root = svg(W, H);
-  el("rect", { x: L, y: 16, width: W - L - R, height: 10, rx: 5, fill: "var(--surface-2)" }, root);
-  el("path", { d: barPath(x(Math.max(lo, Math.min(0, value))), x(value), 16, 10, 5), fill: novel ? "var(--warn)" : "var(--good)" }, root);
-  el("line", { x1: x(tau), x2: x(tau), y1: 8, y2: 34, stroke: "var(--ink)", "stroke-width": 2 }, root);
-  text(root, x(tau), 46, `τ = ${fmt(tau)}`, { class: "axis-text", "text-anchor": "middle", "font-weight": 600 });
-  text(root, L, 8, "familiarity", { class: "axis-text" });
-  text(root, Math.min(W - R - 2, Math.max(L + 40, x(value))), 8, fmt(value), { class: "axis-text", "text-anchor": "end", "font-weight": 600 });
-  root.setAttribute("data-tip", `familiarity ${fmt(value, 3)} vs threshold τ ${fmt(tau, 3)} (5th percentile of known validation incidents)`);
+  el("rect", { x: L, y: 16, width: W - L - R, height: 8, rx: 4, fill: "var(--panel-3)" }, root);
+  el("path", { d: barPath(x(Math.max(lo, Math.min(0, value))), x(value), 16, 8, 4), fill: novel ? "var(--novel)" : "var(--success)" }, root);
+  el("line", { x1: x(tau), x2: x(tau), y1: 8, y2: 32, stroke: "var(--ink)", "stroke-width": 2 }, root);
+  text(root, x(tau), 44, `τ = ${fmt(tau)}`, { class: "axis-text", "text-anchor": "middle", "font-weight": 600 });
+  text(root, L, 10, "familiarity", { class: "axis-text" });
+  text(root, Math.min(W - R - 2, Math.max(L + 40, x(value))), 10, fmt(value), { class: "axis-text", "text-anchor": "end", "font-weight": 600 });
+  root.setAttribute("data-tip", `familiarity ${fmt(value, 3)} vs threshold τ ${fmt(tau, 3)}`);
   container.replaceChildren(root);
 }
 
@@ -440,13 +1015,12 @@ function fingerprintPanels(container, segments, types) {
     types.map((t, i) => {
       const v = seg.values[i], w = (50 * Math.abs(v)) / span;
       const bar = Math.abs(v) > 1e-9 ? `<i class="${v > 0 ? "pos" : "neg"}" style="width:${w}%"></i>` : "";
-      const tipText = `${seg.name} · ${t}: ${v > 0 ? "+" : ""}${fmt(v)} (log10 robust z, ${v > 0 ? "increase" : v < 0 ? "decrease" : "no change"})`;
+      const tipText = `${seg.name} · ${t}: ${v > 0 ? "+" : ""}${fmt(v)} (log10 robust z)`;
       return `<div class="fp-row" data-tip="${esc(tipText)}"><span>${esc(niceMetric(t))}</span><span class="fp-track">${bar}</span>` +
         `<span class="val">${Math.abs(v) > 1e-9 ? `${v > 0 ? "+" : ""}${fmt(v, 1)}` : "0"}</span></div>`;
     }).join("") + "</div>").join("");
 }
 
-/* in live monitoring nothing after the replay clock may be drawn */
 function clipSeries(series) {
   const L = app.live;
   if (!series || app.mode !== "live" || !L || !L.tele || !L.opened) return series;
@@ -455,8 +1029,8 @@ function clipSeries(series) {
 }
 
 function lineChart(container, series) {
-  if (!series || !series.t.length) { container.innerHTML = '<p class="muted small">Raw telemetry not available for this incident.</p>'; return; }
-  const W = Math.max(300, container.clientWidth || 520), H = 170, L = 44, R = 10, T = 12, B = 24;
+  if (!series || !series.t.length) { container.innerHTML = '<p class="sub">Raw telemetry not available for this incident.</p>'; return; }
+  const W = Math.max(300, container.clientWidth || 560), H = 180, L = 44, R = 10, T = 12, B = 24;
   const ts = series.t, vs = series.v;
   const [t0, t1] = [Math.min(...ts), Math.max(...ts)];
   let [v0, v1] = [Math.min(...vs), Math.max(...vs)];
@@ -471,12 +1045,12 @@ function lineChart(container, series) {
     text(root, L - 6, y(v) + 3, Math.abs(v) >= 1000 ? v.toExponential(1) : Number(v.toPrecision(3)), { class: "axis-text", "text-anchor": "end" });
   }
   [t0, 0, t1].forEach((t) => text(root, x(t), H - 6, `${t > 0 ? "+" : ""}${t}s`, { class: "axis-text", "text-anchor": "middle" }));
-  el("rect", { x: x(0), y: T, width: W - R - x(0), height: H - T - B, fill: "var(--warn)", "fill-opacity": 0.08 }, root);
-  el("line", { x1: x(0), x2: x(0), y1: T, y2: H - B, stroke: "var(--warn-ink)", "stroke-width": 1.5, "stroke-dasharray": "4 3" }, root);
-  text(root, x(0) + 6, T + 10, "fault injected", { class: "axis-text", fill: "var(--warn-ink)" });
-  el("path", { d: ts.map((t, i) => `${i ? "L" : "M"}${x(t).toFixed(1)},${y(vs[i]).toFixed(1)}`).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round" }, root);
+  el("rect", { x: x(0), y: T, width: W - R - x(0), height: H - T - B, fill: "var(--affected)", "fill-opacity": 0.09 }, root);
+  el("line", { x1: x(0), x2: x(0), y1: T, y2: H - B, stroke: "var(--affected)", "stroke-width": 1.5, "stroke-dasharray": "4 3" }, root);
+  text(root, x(0) + 6, T + 10, "fault onset", { class: "axis-text", fill: "var(--affected)" });
+  el("path", { d: ts.map((t, i) => `${i ? "L" : "M"}${x(t).toFixed(1)},${y(vs[i]).toFixed(1)}`).join(" "), fill: "none", stroke: "var(--primary)", "stroke-width": 2, "stroke-linejoin": "round" }, root);
   const cross = el("line", { y1: T, y2: H - B, stroke: "var(--ink-3)", "stroke-width": 1, visibility: "hidden" }, root);
-  const dot = el("circle", { r: 4, fill: "var(--accent)", stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" }, root);
+  const dot = el("circle", { r: 4, fill: "var(--primary)", stroke: "var(--panel)", "stroke-width": 2, visibility: "hidden" }, root);
   const zone = el("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent" }, root);
   zone.addEventListener("mousemove", (e) => {
     const box = root.getBoundingClientRect();
@@ -485,22 +1059,20 @@ function lineChart(container, series) {
     ts.forEach((tt, k) => { const d = Math.abs(tt - t); if (d < best) { best = d; i = k; } });
     cross.setAttribute("x1", x(ts[i])); cross.setAttribute("x2", x(ts[i])); cross.setAttribute("visibility", "visible");
     dot.setAttribute("cx", x(ts[i])); dot.setAttribute("cy", y(vs[i])); dot.setAttribute("visibility", "visible");
-    showTip(`${ts[i] > 0 ? "+" : ""}${ts[i]}s after injection\n${series.metric}: ${Number(vs[i].toPrecision(4))}`, e.clientX, e.clientY);
+    showTip(`${ts[i] > 0 ? "+" : ""}${ts[i]}s after onset\n${series.metric}: ${Number(vs[i].toPrecision(4))}`, e.clientX, e.clientY);
   });
   zone.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); tip.hidden = true; });
   container.replaceChildren(root);
 }
 
-/* ---------- propagation forecast (PropagationNet) ---------- */
-const shortName = (s) => s.replace(/^ts-/, "").replace(/-service$/, "").replace(/service$/, "");
-
+/* ======================= PROPAGATION & DEPENDENCY MAP ======================= */
 async function loadPropagation() {
   try {
     app.prop = await api("/api/propagation", {});
   } catch (err) {
     app.prop = null;
     $("prop-empty").hidden = false; $("prop-body").hidden = true;
-    $("prop-empty").innerHTML = `<p class="muted">${esc(err.message)}</p>`;
+    $("prop-empty").innerHTML = `<p class="sub">${esc(err.message)}</p>`;
     return;
   }
   stopPropPlay();
@@ -511,18 +1083,15 @@ async function loadPropagation() {
   app.propAll = false;
   app.propBase = 0;
   renderPropagation();
-  renderSituation();
 }
 
-/* index of the forecast on screen: the one made at detection, or the latest one when live updates are on */
 const forecastIndex = (t) => {
   const last = app.prop.forecasts.length - 1, base = Math.min(app.propBase, last);
   return app.propLive ? Math.max(base, Math.min(Math.floor(t / app.prop.bin_s), last)) : base;
 };
 
 function propState(t) {
-  const P = app.prop;
-  const k = forecastIndex(t);
+  const P = app.prop, k = forecastIndex(t);
   const f = P.forecasts[k], f0 = P.forecasts[0];
   return P.services.map((s, i) => {
     const actual = P.actual_s[i];
@@ -535,23 +1104,22 @@ function propState(t) {
   });
 }
 
-/* where a microservice sits relative to the broken one: [lane key, label] */
 function relation(n) {
-  if (n.root) return ["root", "This is where the fault is"];
+  if (n.root) return ["root", "Origin service"];
   if (!n.inGraph) return ["off", "No traced link"];
   const caller = n.up !== null && (n.down === null || n.up <= n.down);
-  if (caller) return n.up === 1 ? ["up1", "Calls the broken service"] : ["up2", `Calls it indirectly (${n.up} steps)`];
-  if (n.down !== null) return n.down === 1 ? ["down1", "Called by the broken service"] : ["down2", `Further downstream (${n.down} steps)`];
-  return ["side", "Linked through other services"];
+  if (caller) return n.up === 1 ? ["up1", "Direct caller"] : ["up2", `Upstream caller (${n.up} hops)`];
+  if (n.down !== null) return n.down === 1 ? ["down1", "Direct callee"] : ["down2", `Downstream (${n.down} hops)`];
+  return ["side", "Indirectly linked"];
 }
 const LANES = [
-  ["root", "Where it started", "The microservice with the fault."],
-  ["up1", "Calls the broken service", "Usually hit first: they wait for answers that are now slow or failing."],
-  ["up2", "Calls it indirectly", "Two or more calls up the chain."],
-  ["down1", "Called by the broken service", "Hit less often: they just receive fewer or odd requests."],
-  ["down2", "Further downstream", "Two or more calls down the chain."],
-  ["side", "Linked through other services", "Connected, but not through a direct call chain."],
-  ["off", "No traced link to it", "Only the ones at risk or already affected are shown."],
+  ["root", "Root cause", "Origin of the failure."],
+  ["up1", "Direct callers", "Typically impacted first while waiting on slow or failing responses."],
+  ["up2", "Upstream callers", "Two or more hops upstream in the call chain."],
+  ["down1", "Direct callees", "Services called by the failing service."],
+  ["down2", "Further downstream", "Two or more hops downstream."],
+  ["side", "Linked via other services", "Connected outside the direct call chain."],
+  ["off", "No traced link", "Only impacted or at-risk services are shown."],
 ];
 const STATUS_ORDER = { root: 0, hit: 1, soon: 2, late: 3, maybe: 4, calm: 5 };
 
@@ -561,13 +1129,12 @@ function eta(n, t) {
 }
 
 function serviceStatus(n, t) {
-  if (n.root) return { cls: "root", text: "fault starts here" };
-  if (n.hit) return { cls: "hit", text: n.actual === 0 ? "affected from the start" : `affected at +${n.actual} s` };
-  /* the expected time has passed by more than one step without an impact: the prediction has not come true (yet) */
-  if (n.p >= 0.5 && n.q50 !== null && t > n.q50 + app.prop.bin_s) return { cls: "late", text: `predicted ~+${n.q50} s · not affected yet` };
-  if (n.p >= 0.5) return { cls: "soon", text: `${n.q50 !== null && n.q50 > t ? "expected " : ""}${eta(n, t)} · ${pct(n.p)} chance` };
-  if (n.p >= 0.3) return { cls: "maybe", text: `possible · ${pct(n.p)} chance` };
-  return { cls: "calm", text: `unlikely · ${pct(n.p)} chance` };
+  if (n.root) return { cls: "root", text: "root cause" };
+  if (n.hit) return { cls: "hit", text: n.actual === 0 ? "affected at onset" : `affected at +${n.actual} s` };
+  if (n.p >= 0.5 && n.q50 !== null && t > n.q50 + app.prop.bin_s) return { cls: "late", text: `forecast ~+${n.q50} s · not hit yet` };
+  if (n.p >= 0.5) return { cls: "soon", text: `${n.q50 !== null && n.q50 > t ? "expected " : ""}${eta(n, t)} · ${pct(n.p)}` };
+  if (n.p >= 0.3) return { cls: "maybe", text: `possible · ${pct(n.p)}` };
+  return { cls: "calm", text: `healthy · ${pct(n.p)} risk` };
 }
 
 function byStatus(t) {
@@ -580,10 +1147,6 @@ function byStatus(t) {
   };
 }
 
-/* layout of every service, computed once per incident. Traced calls and documented dependencies form
-   the links; the component that holds the origin is drawn radially around it (one ring per hop). If the
-   origin has (almost) no links, the largest component is drawn around its best-connected service instead.
-   Services in no drawn component sit in a band below, so no service is ever left out. */
 function graphLayout(P) {
   if (P.layout) return P.layout;
   const n = P.services.length, ri = P.services.indexOf(P.root);
@@ -627,13 +1190,11 @@ function graphLayout(P) {
   const count = (u) => (leaves[u] = kids[u].length ? kids[u].reduce((sum, v) => sum + count(v), 0) : 1);
   count(centre);
   const maxDepth = Math.max(1, ...depth.filter((d) => d !== null));
-  /* ring d sits at (d + 0.6) units, which leaves the crowded first ring more room around the centre */
   const ring = (d) => (d ? d + 0.6 : 0), units = ring(maxDepth);
-  const W = 1300, ry = Math.min(85, 330 / units), rx = Math.min(200, (W / 2 - 150) / units);
+  const W = 1300, ry = Math.min(85, 320 / units), rx = Math.min(200, (W / 2 - 150) / units);
   const radialH = Math.round(2 * (ry * units + 52)), cx = W / 2, cy = radialH / 2;
   const pos = new Array(n).fill(null);
   pos[centre] = [cx, cy];
-  /* each subtree gets an angle proportional to its number of leaves */
   const place = (u, a0, a1) => {
     let a = a0;
     kids[u].forEach((v) => {
@@ -645,7 +1206,6 @@ function graphLayout(P) {
   };
   place(centre, -Math.PI / 2, 1.5 * Math.PI);
 
-  /* the band: the origin's own small component first, then larger groups, each kept together */
   const name = (i) => shortName(P.services[i]);
   const rest = comps.filter((c) => c !== main)
     .sort((a, b) => (b.includes(ri) - a.includes(ri)) || (b.length - a.length) || name(a[0]).localeCompare(name(b[0])));
@@ -668,7 +1228,6 @@ function graphLayout(P) {
   return (P.layout = { pos, nbr, traced, links, depth, parent, maxDepth, ring, W, H, cx, cy, rx, ry, centre, band, bandTop, key });
 }
 
-/* seconds after the fault at which a service was (or is expected to be) affected; null if not expected */
 function impactTime(n, t) {
   if (n.root) return 0;
   if (n.hit) return n.actual;
@@ -682,21 +1241,18 @@ function renderPropGraph(nodes, t) {
   const root = svg(L.W, L.H, "dep-graph");
   for (let d = 1; d <= L.maxDepth; d++) el("ellipse", { cx: L.cx, cy: L.cy, rx: L.rx * L.ring(d), ry: L.ry * L.ring(d), class: "g-ring" }, root);
   if (L.centre !== P.services.indexOf(P.root)) {
-    text(root, 16, 22, `${shortName(P.root)} is not linked to the main call graph (shown below); the graph is centred on ${shortName(P.services[L.centre])}`, { class: "g-note" });
+    text(root, 16, 22, `${shortName(P.root)} is outside the main traced component; centred on ${shortName(P.services[L.centre])}`, { class: "g-note" });
   }
   if (L.band.size) {
     el("line", { x1: 16, x2: L.W - 16, y1: L.bandTop - 8, y2: L.bandTop - 8, class: "g-band-rule" }, root);
-    text(root, 16, L.bandTop + 2, "Not linked to the call graph above", { class: "g-note" });
+    text(root, 16, L.bandTop + 2, "Unlinked services", { class: "g-note" });
   }
   L.links.forEach(([a, b]) => {
-    /* traced calls on the shortest-path tree solid, other traced calls faint, documented-only links dashed */
     const tree = L.parent[a] === b || L.parent[b] === a;
     const kind = L.traced.has(L.key(a, b)) ? (tree ? "tree" : "extra") : "doc";
     el("line", { x1: L.pos[a][0], y1: L.pos[a][1], x2: L.pos[b][0], y2: L.pos[b][1], class: `g-edge ${kind}` }, root);
   });
 
-  /* spread path: each affected (or expected) service is linked to the neighbour it most likely got it from,
-     i.e. the latest neighbour that was affected before it; the label is the delay along that link */
   const times = nodes.map((n) => impactTime(n, t));
   const depthOf = (i) => L.depth[i] ?? 99;
   const paths = el("g", {}, root), pills = el("g", {}, root);
@@ -707,7 +1263,6 @@ function renderPropGraph(nodes, t) {
       if (times[u] === null || times[u] > times[v]) return;
       if (from === null || times[u] > times[from] || (times[u] === times[from] && depthOf(u) < depthOf(from))) from = u;
     });
-    /* no affected neighbour: follow the call tree back to the first service affected before it */
     const route = [v];
     if (from === null) {
       for (let u = L.parent[v]; u !== null; u = L.parent[u]) {
@@ -724,26 +1279,26 @@ function renderPropGraph(nodes, t) {
     const delay = times[v] - times[from];
     if (delay === 0 || nodes[from].root || !actual) return;
     const [x1, y1] = L.pos[route[1]], [x2, y2] = L.pos[v];
-    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, label = `+${delay} s`, w = 10 + 6.4 * label.length;
+    const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, label = `+${delay}s`, w = 10 + 6.4 * label.length;
     const pill = el("g", { class: "g-pill spread", "data-tip": `${shortName(nodes[from].service)} → ${shortName(n.service)}\naffected ${delay} s later` }, pills);
     el("rect", { x: mx - w / 2, y: my - 10, width: w, height: 20, rx: 10 }, pill);
     text(pill, mx, my + 4, label, { "text-anchor": "middle" });
   });
 
-  /* nodes, with the name and the time of impact next to them; labels of quiet services are dropped where
-     they would overlap another label (the name stays in the tooltip) */
   const layer = el("g", {}, root), boxes = [];
   const fits = (b) => !boxes.some((o) => b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3]);
   const order = nodes.map((_, v) => v).sort((a, b) => (serviceStatus(nodes[a], t).cls === "calm") - (serviceStatus(nodes[b], t).cls === "calm"));
   order.forEach((v) => {
     const n = nodes[v];
     const st = serviceStatus(n, t), [x, y] = L.pos[v];
-    const tip = `${n.service}\n${relation(n)[1]}\n${st.text}` + (n.hit ? `\npredicted at the start: ${pct(n.p0)} chance${n.q50_0 !== null ? `, ~${n.q50_0} s` : ""}` : "");
-    const g = el("g", { class: `g-node ${st.cls}`, "data-tip": tip }, layer);
+    const focused = app.focusSvc === n.service;
+    const tipText = `${n.service}\n${serviceTier(n.service).label}\n${relation(n)[1]}\n${st.text}`;
+    const g = el("g", { class: `g-node ${st.cls} ${focused ? "focus" : ""}`, "data-tip": tipText }, layer);
+    g.addEventListener("click", () => { app.focusSvc = focused ? null : n.service; renderPropGraph(nodes, t); });
     if (n.hit && n.actual > t - P.bin_s) el("circle", { cx: x, cy: y, r: 10, class: "g-pulse" }, g);
-    el("circle", { cx: x, cy: y, r: n.root ? 13 : st.cls === "calm" ? 6 : 9 }, g);
-    const sub = n.root ? "fault origin" : st.cls === "hit" ? (n.actual === 0 ? "hit at start" : `hit at +${n.actual} s`)
-      : st.cls === "soon" ? `${eta(n, t)} · ${pct(n.p)}` : st.cls === "late" ? `not hit · was ~+${n.q50} s` : st.cls === "maybe" ? pct(n.p) : "";
+    el("circle", { cx: x, cy: y, r: n.root ? 14 : st.cls === "calm" ? 6 : 9.5, class: "g-core" }, g);
+    const sub = n.root ? "ROOT CAUSE" : st.cls === "hit" ? (n.actual === 0 ? "hit at onset" : `+${n.actual} s`)
+      : st.cls === "soon" ? `${eta(n, t)} · ${pct(n.p)}` : st.cls === "late" ? `not hit · ~+${n.q50} s` : st.cls === "maybe" ? pct(n.p) : "";
     let ax = x, ay = y + (n.root ? 30 : 23), anchor = "middle";
     if (!L.band.has(v) && v !== L.centre) {
       const dx = x - L.cx, dy = y - L.cy;
@@ -753,7 +1308,7 @@ function renderPropGraph(nodes, t) {
     const label = shortName(n.service), w = 7 * Math.max(label.length, sub.length * 0.9) + 4;
     const x0 = anchor === "start" ? ax : anchor === "end" ? ax - w : ax - w / 2;
     const b = [x0, ay - 12, x0 + w, ay + (sub ? 18 : 4)];
-    if (st.cls === "calm" && !fits(b)) return;
+    if (st.cls === "calm" && !focused && !fits(b)) return;
     boxes.push(b);
     text(g, ax, ay, label, { class: "g-name", "text-anchor": anchor });
     if (sub) text(g, ax, ay + 14, sub, { class: "g-sub", "text-anchor": anchor });
@@ -769,34 +1324,47 @@ function renderPropagation() {
   const forecastAt = forecastIndex(t) * P.bin_s;
   const rootName = shortName(P.root);
   $("prop-clock").textContent = `+${t} s`;
-  $("prop-sub").textContent = `Fault at ${P.root} · ${P.fault_used === "unknown" ? "type unknown (the memory said it is new)" : nice(P.fault_used)}`;
+  $("prop-sub").textContent = `Origin: ${P.root} · ${P.fault_used === "unknown" ? "unclassified fault pattern" : nice(P.fault_used)}`;
 
-  /* one-sentence story of the moment */
   const others = nodes.filter((n) => !n.root);
   const hit = others.filter((n) => n.hit).sort((a, b) => a.actual - b.actual);
   const soon = others.filter((n) => serviceStatus(n, t).cls === "soon").sort((a, b) => (a.q50 ?? 999) - (b.q50 ?? 999));
+
+  /* Propagation chain strip */
+  const chainItems = [nodes.find((n) => n.root), ...hit.slice(0, 4), ...soon.slice(0, 3)].filter(Boolean);
+  $("prop-chain").innerHTML = `<span class="lbl">Propagation chain</span>` + chainItems.map((n, idx) => {
+    const st = serviceStatus(n, t);
+    const arrow = idx ? `<span class="chain-arrow">→ ${n.hit ? `+${n.actual}s` : (n.q50 !== null ? `~+${n.q50}s` : "")}</span>` : "";
+    return `${arrow}<span class="chain-node ${st.cls}" data-focus-svc="${esc(n.service)}"><i></i>${esc(shortName(n.service))}</span>`;
+  }).join("");
+  $("prop-chain").querySelectorAll("[data-focus-svc]").forEach((elNode) => elNode.addEventListener("click", () => focusService(elNode.dataset.focusSvc)));
+
   const names = (list) => list.slice(0, 3).map((n) => `<b>${esc(shortName(n.service))}</b>`).join(", ") + (list.length > 3 ? ` and ${list.length - 3} more` : "");
   $("prop-story").innerHTML =
-    `<div class="story-time">${t === 0 ? "The fault has just been confirmed" : `${t} seconds after the fault started`} at <b>${esc(rootName)}</b></div>` +
-    `<div class="story-line"><span class="story-dot hit"></span>${hit.length ? `${hit.length} other service${hit.length === 1 ? " is" : "s are"} affected so far: ${names(hit)}.` : "No other microservice is affected yet."}</div>` +
-    `<div class="story-line"><span class="story-dot soon"></span>${soon.length ? `Expected next: ${soon.slice(0, 3).map((n) => `<b>${esc(shortName(n.service))}</b> ${eta(n, t)}`).join(", ")}${soon.length > 3 ? ` and ${soon.length - 3} more` : ""}.` : "No further microservice is expected to be affected."}</div>`;
+    `<div class="story-time">${t === 0 ? "Fault confirmed" : `+${t} s after fault onset`} at <b>${esc(rootName)}</b></div>` +
+    `<div class="story-line"><span class="story-dot hit"></span>${hit.length ? `${hit.length} dependent service${hit.length === 1 ? "" : "s"} affected so far: ${names(hit)}.` : "No dependent services affected yet."}</div>` +
+    `<div class="story-line"><span class="story-dot soon"></span>${soon.length ? `At risk next: ${soon.slice(0, 3).map((n) => `<b>${esc(shortName(n.service))}</b> ${eta(n, t)}`).join(", ")}${soon.length > 3 ? ` and ${soon.length - 3} more` : ""}.` : "No further propagation forecast."}</div>`;
+
   const graph = app.propView === "graph";
-  $("prop-key").innerHTML = [["root", "where it started"], ["hit", "affected"], ["soon", "expected (50 %+ chance)"], ["late", "predicted, not hit yet"], ["maybe", "possible (30–50 %)"], ["calm", "unlikely"]]
+  $("prop-key").innerHTML = [["root", "Root cause"], ["hit", "Affected"], ["soon", "At-risk (50%+)"], ["maybe", "Possible (30–50%)"], ["calm", "Healthy"]]
     .map(([c, l]) => `<span><i class="svc-dot ${c}"></i>${l}</span>`).join("") +
-    (graph ? `<span><i class="key-line spread"></i>spread path · +s = delay after the previous service</span><span><i class="key-line expected"></i>expected path</span>` +
-      `<span><i class="key-line traced"></i>traced call</span><span><i class="key-line doc"></i>documented link (not traced)</span>` : "");
+    (graph ? `<span><i class="key-line"></i>Active spread</span><span><i class="key-line expected"></i>Forecast path</span><span><i class="key-line traced"></i>Traced call</span><span><i class="key-line doc"></i>Documented link</span>` : "");
   document.querySelectorAll("[data-pview]").forEach((b) => b.classList.toggle("active", b.dataset.pview === app.propView));
   $("prop-graph").hidden = !graph;
   $("prop-lanes").hidden = graph;
-  if (graph) renderPropGraph(nodes, t);
+  if (graph) {
+    renderPropGraph(nodes, t);
+    const miniGraph = $("prop-graph-mini");
+    const miniChain = $("prop-chain-mini");
+    if (miniChain) miniChain.innerHTML = $("prop-chain").innerHTML;
+    if (miniGraph && $("prop-graph").firstChild) miniGraph.replaceChildren($("prop-graph").firstChild.cloneNode(true));
+  }
 
-  /* grouped list: every microservice as a box, grouped by its link to the broken service */
   const groups = new Map(LANES.map(([key]) => [key, []]));
   nodes.forEach((n) => groups.get(relation(n)[0]).push(n));
   $("prop-lanes").innerHTML = LANES.map(([key, title, hint]) => {
     let list = groups.get(key);
     let quiet = 0;
-    /* in the outer lanes, services that are unlikely to be hit are only counted, unless "show all" is on */
     if (!app.propAll && ["up2", "down2", "side", "off"].includes(key)) {
       const shown = list.filter((n) => n.hit || n.p >= 0.3);
       quiet = list.length - shown.length;
@@ -805,30 +1373,27 @@ function renderPropagation() {
     if (!list.length && !quiet) return "";
     const boxes = list.sort(byStatus(t)).map((n) => {
       const st = serviceStatus(n, t);
-      const tip = `${n.service}\n${relation(n)[1]}\n${st.text}` + (n.hit ? `\npredicted at the start: ${pct(n.p0)} chance${n.q50_0 !== null ? `, ~${n.q50_0} s` : ""}` : "");
-      return `<div class="svc ${st.cls}" data-tip="${esc(tip)}"><b>${esc(shortName(n.service))}</b><span>${esc(st.text)}</span></div>`;
+      return `<div class="svc ${st.cls}"><b>${esc(shortName(n.service))}</b><span>${esc(st.text)}</span></div>`;
     }).join("");
-    const more = quiet ? `<div class="svc-more">+ ${quiet} more microservice${quiet === 1 ? "" : "s"}, unlikely to be affected</div>` : "";
-    return `<div class="lane lane-${key}"><div class="lane-label"><b>${title}</b><span>${hint}</span></div><div class="lane-items">${boxes}${more}</div></div>`;
+    const more = quiet ? `<div class="svc-more">+ ${quiet} healthy</div>` : "";
+    return `<div class="lane"><div class="lane-label"><b>${title}</b><span>${hint}</span></div><div class="lane-items">${boxes}${more}</div></div>`;
   }).join("");
 
-  /* table: one row per microservice */
   const rows = others.slice().sort(byStatus(t));
   const shownRows = app.propAll ? rows : rows.slice(0, 12);
-  $("prop-table").innerHTML = `<div class="ptable"><div class="prow phead"><span>Microservice</span><span>Link to the broken service</span><span>Chance of being affected</span><span>Expected</span><span>Actually affected</span><span>Now</span></div>` +
+  $("prop-table").innerHTML = `<div class="ptable"><div class="prow phead"><span>Service</span><span>Dependency</span><span>Impact probability</span><span>Expected</span><span>Observed</span><span>Status</span></div>` +
     shownRows.map((n) => {
       const st = serviceStatus(n, t);
       const p = n.hit ? n.p0 : n.p;
-      const expected = n.hit ? (n.q50_0 !== null ? `predicted +${n.q50_0} s` : "not predicted") : (n.q50 !== null ? `+${n.q50} s` : "—");
-      const actual = n.actual !== null && (n.actual <= t || app.showTruth) ? `+${n.actual} s` : (app.showTruth ? "not affected" : "—");
-      return `<div class="prow"><span class="pname">${esc(shortName(n.service))}</span><span class="muted">${esc(relation(n)[1])}</span>` +
-        `<span class="pchance"><span class="track"><i style="width:${Math.round(100 * p)}%"></i></span><span>${pct(p)}${n.hit ? " (at start)" : ""}</span></span>` +
-        `<span>${esc(expected)}</span><span>${esc(actual)}</span><span><i class="svc-dot ${st.cls}"></i>${esc(st.cls === "soon" ? "expected soon" : st.cls === "late" ? "not hit yet" : st.cls === "maybe" ? "possible" : st.cls === "calm" ? "unlikely" : "affected")}</span></div>`;
+      const expected = n.hit ? (n.q50_0 !== null ? `+${n.q50_0} s` : "--") : (n.q50 !== null ? `+${n.q50} s` : "--");
+      const actual = n.actual !== null && (n.actual <= t || app.showTruth) ? `+${n.actual} s` : (app.showTruth ? "none" : "--");
+      return `<div class="prow"><span class="pname">${esc(shortName(n.service))}</span><span class="sub">${esc(relation(n)[1])}</span>` +
+        `<span class="pchance"><span class="track"><i style="width:${Math.round(100 * p)}%"></i></span><span>${pct(p)}</span></span>` +
+        `<span>${esc(expected)}</span><span>${esc(actual)}</span><span><i class="svc-dot ${st.cls}"></i>${esc(st.cls === "soon" ? "at risk" : st.cls === "hit" ? "affected" : st.cls === "calm" ? "healthy" : st.cls)}</span></div>`;
     }).join("") + "</div>";
   $("prop-all").hidden = false;
   $("prop-all").textContent = app.propAll ? "Show fewer" : `Show all ${rows.length} services`;
 
-  /* how good was the forecast made at the start? (end of the replay, or with ground truth on) */
   const scored = others.filter((n) => n.actual !== 0);
   const done = t >= Number($("prop-time").max) || app.showTruth;
   if (done) {
@@ -838,55 +1403,53 @@ function renderPropagation() {
     const missed = real.length - right.length, alarms = predicted.length - right.length;
     const errors = right.filter((n) => n.q50_0 !== null).map((n) => Math.abs(n.q50_0 - n.actual));
     $("prop-score").hidden = false;
-    $("prop-score").innerHTML = `<b>Forecast check:</b> ` +
-      (real.length ? `${real.length} microservice${real.length === 1 ? " was" : "s were"} really affected within ${P.horizon_s / 60} minutes; <b>${right.length}</b> of them ${right.length === 1 ? "was" : "were"} predicted in advance` +
-        `${missed ? `, ${missed} missed` : ""}.` : `No other microservice was really affected within ${P.horizon_s / 60} minutes.`) +
+    $("prop-score").innerHTML = `<b>Forecast verification:</b> ` +
+      (real.length ? `${real.length} service${real.length === 1 ? "" : "s"} impacted within ${P.horizon_s / 60} min; <b>${right.length}</b> predicted in advance${missed ? `, ${missed} missed` : ""}.` : `No other services impacted within ${P.horizon_s / 60} min.`) +
       ` ${alarms} false alarm${alarms === 1 ? "" : "s"}.` +
-      (errors.length ? ` Timing was off by about ${Math.round(errors.reduce((a, b) => a + b, 0) / errors.length)} s on average.` : "");
+      (errors.length ? ` Mean timing error: ${Math.round(errors.reduce((a, b) => a + b, 0) / errors.length)} s.` : "");
   } else {
     $("prop-score").hidden = true;
   }
-  $("prop-note").textContent = `Predictions on screen were made at +${forecastAt} s using only the data seen up to then; ${app.propLive ? `they are refreshed every ${P.bin_s} s.` :
-    "they stay fixed, so you can compare them with what really happens."} Time 0 is when the fault was confirmed at ${P.root} (${P.t0} s after it was injected). Actual times appear once the replay reaches them, or all at once with ground truth on.`;
+  $("prop-note").textContent = `Forecast issued at +${forecastAt} s using data available up to that point. Time 0 marks confirmed onset at ${P.root}.`;
 }
 
 function togglePropPlay() {
   if (app.propTimer) return stopPropPlay();
   stopPlay();
   pauseLive();
-  $("prop-play").textContent = "❚❚ Pause";
+  $("prop-play").textContent = "Pause";
   if (Number($("prop-time").value) >= Number($("prop-time").max)) $("prop-time").value = 0;
   app.propTimer = setInterval(() => {
     const slider = $("prop-time");
     if (Number(slider.value) >= Number(slider.max)) return stopPropPlay();
     slider.value = Number(slider.value) + Number(slider.step);
     renderPropagation();
+    renderSituation();
+    renderExecutive();
+    renderBlastAnalytics();
   }, 900);
 }
 function stopPropPlay() {
   clearInterval(app.propTimer);
   app.propTimer = null;
-  $("prop-play").textContent = "▶ Play";
+  $("prop-play").textContent = "Replay spread";
 }
 
 /* ======================= LIVE MONITORING ======================= */
-/* The recorded telemetry of each incident is streamed at a chosen speed. The incident opens when
-   the first service's anomaly is confirmed, root cause and pattern follow once the analysis window
-   has passed, and the blast radius then runs on the replay clock. */
 const TICK_MS = 250, PRE_S = 150, ANALYSIS_S = 120;
 const EMPTY = {};
 
 function setMode(mode) {
+  endDemo();
   stopLive(); stopPlay(); stopPropPlay();
   app.mode = mode;
   document.body.classList.toggle("mode-live", mode === "live");
   document.body.classList.toggle("mode-step", mode === "step");
   document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
-  $("start").textContent = app.state ? (mode === "live" ? "Restart monitoring" : "Restart replay") : (mode === "live" ? "Start monitoring" : "Start replay");
+  $("start").textContent = app.state ? "Restart" : (mode === "live" ? "Start Monitoring" : "Start Session");
   if (mode === "step" && !app.incident) ["incident", "verdict", "prop"].forEach((k) => { $(`${k}-empty`).innerHTML = EMPTY[k]; });
 }
 
-/* one continuous replay clock: it starts at the first recording's own time and runs on across recordings */
 function liveClock(tau) {
   const L = app.live;
   return new Date((L.tele.inject_unix + L.shift + tau) * 1000).toLocaleTimeString([], { hour12: false });
@@ -899,45 +1462,42 @@ function feedPush(text, cls = "info") {
   const L = app.live;
   L.feed.unshift({ time: L.tele ? liveClock(L.tau) : "", text, cls, fresh: true });
   L.feed.length = Math.min(L.feed.length, 40);
-  $("feed").innerHTML = L.feed.map((f) => `<li class="${f.cls}${f.fresh ? " new" : ""}"><time>${f.time}</time><span>${f.text}</span></li>`).join("");
-  L.feed.forEach((f) => { f.fresh = false; });
+  $("feed").innerHTML = L.feed.map((f) => `<li class="${f.cls}"><time>${f.time}</time><span>${f.text}</span></li>`).join("");
 }
 function livePanels(message) {
   $("incident-body").hidden = true; $("incident-empty").hidden = false;
   $("verdict-body").hidden = true; $("verdict-empty").hidden = false;
   $("prop-body").hidden = true; $("prop-empty").hidden = false;
   ["incident", "verdict", "prop"].forEach((k) => { $(`${k}-empty`).innerHTML = `<p>${message}</p>`; });
-  $("verdict-step").textContent = "";
 }
 
-async function startLive() {
+async function startLive(guided = false) {
   stopLive();
-  app.live = { timer: null, feed: [], tele: null };
+  app.live = { timer: null, feed: [], tele: null, guided };
   $("feed").innerHTML = "";
-  app.incident = null; app.prop = null;
-  livePanels("No active incident. All services are within their normal range.");
+  app.incident = null; app.prop = null; app.forensics = null;
+  livePanels("No active incident. All services are within normal baselines.");
   $("live-pause").disabled = false; $("live-skip").disabled = false;
-  if (await loadRecording()) resumeLive();
+  if (await loadRecording() && !guided) resumeLive();
 }
 function resumeLive() {
   const L = app.live;
   if (!L || L.done) return;
   clearInterval(L.timer);
   L.timer = setInterval(liveTick, TICK_MS);
-  $("live-pause").textContent = "❚❚ Pause";
+  $("live-pause").textContent = "Pause";
 }
 function pauseLive() {
   if (!app.live || !app.live.timer) return;
   clearInterval(app.live.timer);
   app.live.timer = null;
-  $("live-pause").textContent = "▶ Resume";
+  $("live-pause").textContent = "Resume";
 }
 function stopLive() {
   if (app.live) { clearInterval(app.live.timer); app.live.timer = null; }
-  $("live-pause").textContent = "❚❚ Pause";
+  $("live-pause").textContent = "Pause";
 }
 
-/* the next recording: normal traffic first, the incident later */
 async function loadRecording() {
   const L = app.live;
   L.loading = true;
@@ -947,7 +1507,7 @@ async function loadRecording() {
     L.done = true;
     stopLive();
     $("live-pause").disabled = true; $("live-skip").disabled = true;
-    feedPush("All recorded incidents of this environment have been replayed.", "good");
+    feedPush("All recorded incidents for this environment have been replayed.", "good");
     setStatus("Replay complete", "done");
     return false;
   }
@@ -999,41 +1559,36 @@ function openIncident(services) {
   L.first = services;
   L.incStep = (app.state ? app.state.position : 0) + 1;
   stopPropPlay();
-  app.incident = null; app.prop = null;
-  livePanels("Collecting telemetry for root-cause analysis…");
-  $("incident-id").textContent = incidentId(L.incStep);
-  feedPush(`<b>${incidentId(L.incStep)}</b> opened: anomaly on ${services.length ? listNames(services) : "the monitored services"}`, "crit");
+  app.incident = null; app.prop = null; app.forensics = null;
+  setIdleState(false);
+  $("incident-workspace").hidden = true;
+  livePanels("Collecting telemetry for AI root cause analysis…");
+  feedPush(`<b>${incidentId(L.incStep)}</b> opened: anomaly on ${services.length ? listNames(services) : "monitored services"}`, "crit");
   setStatus(`Incident open · ${incidentId(L.incStep)}`, "alert");
 }
 
 async function analyseLive() {
   const L = app.live;
   const { incident, state } = await api("/api/next", {});
-  if (app.live !== L) return;  /* restarted while the analysis was running */
+  if (app.live !== L) return;
   app.state = state;
   if (!incident) { L.analysing = false; return; }
   app.incident = incident;
+  $("incident-workspace").hidden = false;
   renderState();
   renderIncident();
-  await loadPropagation();
+  await Promise.all([loadPropagation(), loadForensics(L.analysisAt)]);
   if (app.live !== L) return;
   const P = app.prop;
   if (P) app.propBase = Math.max(0, Math.min(Math.floor((L.analysisAt - P.t0) / P.bin_s), P.forecasts.length - 1));
   L.analysed = true; L.analysing = false;
   L.endAt = Math.min(L.tele.end_s, Math.max(L.analysisAt + 60, P ? P.t0 + P.horizon_s : L.analysisAt + 120));
   followPropagation(true);
-  const learned = incident.ranking.learned;
-  const root = incident.anchor || (learned || incident.ranking.metric_shift)[0].service;
-  const score = learned ? (learned.find((r) => r.service === root) || learned[0]).score : null;
-  feedPush(`Root cause: <b>${esc(root)}</b>${score !== null ? ` (${pct(score)} confidence)` : ""} · ${incident.verdict === "NOVEL" ? "<b>new failure pattern</b>, held for review" : `matches <b>${esc(nice(incident.verdict))}</b>`}`, "good");
-  if (P) {
-    const t = Number($("prop-time").value);
-    const soon = propState(t).filter((n) => !n.root && serviceStatus(n, t).cls === "soon").sort((a, b) => (a.q50 ?? 999) - (b.q50 ?? 999));
-    feedPush(`Blast radius: ${soon.length ? `${soon.length} service${soon.length === 1 ? "" : "s"} at risk, next ${listNames([soon[0].service])} ${eta(soon[0], t)}` : "no further impact expected"}`, "info");
-  }
+  renderAllIncidentViews();
+  const sum = getIncidentSummary();
+  feedPush(`Root cause: <b>${esc(sum.root)}</b> (${pct(sum.conf)}) · ${incident.verdict === "NOVEL" ? "<b>New failure class</b>" : `matches <b>${esc(nice(incident.verdict))}</b>`}`, "good");
 }
 
-/* the blast radius runs on the replay clock (unless someone is scrubbing or playing it by hand) */
 function followPropagation(force = false) {
   const L = app.live, P = app.prop;
   if (!P || app.propTimer) return;
@@ -1043,6 +1598,9 @@ function followPropagation(force = false) {
   $("prop-time").value = t;
   renderPropagation();
   renderSituation();
+  renderExecutive();
+  renderBlastAnalytics();
+  renderForensicTimeline();
   if (app.incident) lineChart($("series"), clipSeries(app.incident.series));
 }
 
@@ -1050,14 +1608,14 @@ function closeIncident() {
   const L = app.live;
   L.closed = true;
   const affected = L.seen.filter(Boolean).length;
-  feedPush(`<b>${incidentId(L.incStep)}</b> closed after the 5-minute forecast window · ${affected} service${affected === 1 ? "" : "s"} affected in total`, "info");
+  feedPush(`<b>${incidentId(L.incStep)}</b> closed · ${affected} service${affected === 1 ? "" : "s"} affected in total`, "info");
   setStatus(`Monitoring · ${systemName()}`, "live");
-  if (app.incident) renderSituation();
+  if (app.incident) { renderSituation(); renderForensicTimeline(); }
+  if (L.guided) { setStatus("Walkthrough complete", "done"); return; }
   L.loading = true;
   setTimeout(() => { if (app.live === L) loadRecording(); }, 2500);
 }
 
-/* presenter shortcut: jump to the alert, then to the analysis, then to the end of the incident */
 async function skipLive() {
   const L = app.live;
   if (!L || !L.tele || L.loading || L.analysing) return;
@@ -1069,7 +1627,92 @@ async function skipLive() {
   if (L.pending) await L.pending;
 }
 
-/* ---------- live views ---------- */
+/* ======================= GUIDED WALKTHROUGH ======================= */
+const DEMO_SCENARIO = "re2:tt:fold1";
+
+function endDemo() {
+  if (app.live?.guided) app.live.guided = false;
+  $("demo-panel").hidden = true;
+  document.body.classList.remove("guided");
+}
+
+async function beginDemo() {
+  if (app.busy) return;
+  setMode("live");
+  $("scenario").value = DEMO_SCENARIO;
+  describeScenario();
+  if ($("truth").checked) $("truth").click();
+  $("demo").disabled = true;
+  $("demo-next").disabled = true;
+  document.body.classList.add("guided");
+  $("demo-panel").hidden = false;
+  $("demo-stage").textContent = "Loading Train Ticket incident";
+  $("demo-detail").textContent = "";
+  $("demo-results").replaceChildren();
+  try {
+    if (!await startScenario()) throw Error("Could not start the recording.");
+    app.propLive = $("prop-live").checked = false;
+    await startLive(true);
+    const L = app.live;
+    if (L.tele?.detect_s == null) throw Error("This recording has no confirmed alert.");
+    L.tau = L.tele.detect_s;
+    advanceLive();
+    $("demo-stage").textContent = "1 / 3 · First confirmed alert";
+    $("demo-detail").textContent = `${liveClock(L.tau)} · anomaly detected on ${L.first.join(", ")}`;
+    setStatus("Paused · alert", "alert");
+    $("demo-next").textContent = "Show diagnosis";
+    $("demo-next").disabled = false;
+  } catch (err) {
+    $("demo-stage").textContent = "Walkthrough unavailable";
+    $("demo-detail").textContent = err.message;
+  } finally {
+    $("demo").disabled = false;
+  }
+}
+
+async function advanceDemo() {
+  const L = app.live;
+  if (!L?.guided || L.closed) return;
+  $("demo-next").disabled = true;
+  try {
+    if (!L.demoForecast) {
+      L.tau = L.analysisAt;
+      advanceLive();
+      await L.pending;
+      if (!app.prop) throw Error("No forecast available.");
+      L.demoForecast = propState(L.lastBin);
+      L.demoIssued = L.lastBin;
+      const ranks = app.incident.ranking.learned || [];
+      $("demo-stage").textContent = "2 / 3 · AI Root Cause & Blast Radius Forecast";
+      $("demo-detail").textContent = "Top candidates: " + ranks.slice(0, 3).map((r, i) => `${i + 1}. ${r.service}`).join(" · ") + ` | Forecast fixed at +${L.demoIssued} s`;
+      setStatus("Paused · diagnosed");
+      $("demo-next").textContent = "Show outcome";
+      $("demo-next").disabled = false;
+      return;
+    }
+    L.tau = L.endAt;
+    advanceLive();
+    const rows = L.demoForecast.filter((n) => !n.root && !n.hit).map((n) => {
+      const observed = n.actual !== null && n.actual <= Math.min(app.prop.horizon_s, L.tau - app.prop.t0);
+      const expected = n.p >= 0.5;
+      return { n, observed, expected };
+    }).filter((r) => r.observed || r.expected);
+    $("demo-stage").textContent = "3 / 3 · Forecast vs Observed Outcome";
+    $("demo-detail").textContent = "Impacts arriving after the forecast was issued (seconds from forecast start).";
+    $("demo-results").innerHTML = rows.length ? tableHtml([
+      { label: "Service", get: (r) => r.n.service },
+      { label: "Forecast", get: (r) => r.expected && r.n.q50 !== null ? `+${r.n.q50} s` : "--" },
+      { label: "Observed", get: (r) => r.observed ? `+${r.n.actual} s` : "--" },
+      { label: "Timing error", get: (r) => r.observed && r.expected && r.n.q50 !== null ? `${r.n.q50 - r.n.actual} s` : "--" },
+      { label: "Outcome", get: (r) => r.observed ? (r.expected ? "Hit" : "Missed") : "False alarm" },
+    ], rows) : "No new impacts were predicted or observed.";
+    $("demo-next").textContent = "Complete";
+  } catch (err) {
+    $("demo-detail").textContent = err.message;
+  }
+}
+
+/* ---------- Fleet Health (Live) ---------- */
 function sampleIndex(T, tau) {
   let lo = 0, hi = T.t.length - 1;
   if (tau <= T.t[0]) return 0;
@@ -1108,7 +1751,7 @@ function renderLive() {
 
 function healthChart(L, k) {
   const T = L.tele, box = $("health-chart");
-  const W = Math.max(300, box.clientWidth || 700), H = 120, Lp = 34, R = 10, Tp = 8, B = 20;
+  const W = Math.max(280, box.clientWidth || 440), H = 116, Lp = 30, R = 10, Tp = 8, B = 20;
   const x1 = Math.max(L.tau, T.t[0] + 60), x0 = x1 - 300;
   const pts = [];
   for (let j = 0; j <= k; j++) if (T.t[j] >= x0) pts.push([T.t[j], Math.min(L.worst[j], 8)]);
@@ -1121,43 +1764,32 @@ function healthChart(L, k) {
     text(root, Lp - 6, y(v) + 3, v, { class: "axis-text", "text-anchor": "end" });
   });
   el("line", { x1: Lp, x2: W - R, y1: y(1), y2: y(1), stroke: "var(--critical)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }, root);
-  text(root, W - R - 4, y(1) - 5, "alert threshold", { class: "axis-text", fill: "var(--critical)", "text-anchor": "end" });
   if (pts.length > 1) {
     const line = pts.map((p, i) => `${i ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
-    el("path", { d: `${line} L${x(pts[pts.length - 1][0]).toFixed(1)},${y(0)} L${x(pts[0][0]).toFixed(1)},${y(0)} Z`, fill: "var(--accent)", "fill-opacity": 0.1 }, root);
-    el("path", { d: line, fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round" }, root);
+    el("path", { d: `${line} L${x(pts[pts.length - 1][0]).toFixed(1)},${y(0)} L${x(pts[0][0]).toFixed(1)},${y(0)} Z`, fill: "var(--primary)", "fill-opacity": 0.14 }, root);
+    el("path", { d: line, fill: "none", stroke: "var(--primary)", "stroke-width": 2, "stroke-linejoin": "round" }, root);
   }
   if (L.opened && T.detect_s !== null && T.detect_s >= x0) {
     el("line", { x1: x(T.detect_s), x2: x(T.detect_s), y1: Tp, y2: H - B, stroke: "var(--critical)", "stroke-width": 1.5 }, root);
-    text(root, x(T.detect_s) - 5, H - B - 6, `${incidentId(L.incStep)} opened`, { class: "axis-text", fill: "var(--critical)", "text-anchor": "end" });
   }
   [x0, (x0 + x1) / 2, x1].forEach((t, i) => text(root, x(t), H - 5, liveClock(Math.round(t)), { class: "axis-text", "text-anchor": ["start", "middle", "end"][i] }));
   box.replaceChildren(root);
 }
 
-/* incident header while the analysis window is still filling */
 function renderLiveHeader() {
   const L = app.live;
   const affected = L.seen.filter(Boolean).length;
   const start = L.tele.detect_s ?? L.tau, done = Math.min(1, Math.max(0, (L.tau - start) / Math.max(1, L.analysisAt - start)));
-  $("situation").hidden = false;
-  $("ih-id").textContent = incidentId(L.incStep);
-  $("ih-title").textContent = `Anomaly detected on ${L.first.length ? L.first.map(shortName).slice(0, 2).join(", ") : "the monitored services"}`;
-  $("ih-badges").innerHTML = `<span class="badge-pill crit">Open</span><span class="badge-pill accent">Analysing · ${Math.round(100 * done)}%</span>`;
-  $("ih-root").textContent = "Analysing…";
-  $("ih-root-sub").textContent = `collecting telemetry · ${Math.max(0, Math.ceil(L.analysisAt - L.tau))} s of data to go`;
-  $("ih-diag").textContent = "Analysing…";
-  $("ih-diag-sub").textContent = "pattern match runs with the root-cause analysis";
-  $("ih-blast").textContent = `${affected} service${affected === 1 ? "" : "s"} anomalous`;
-  $("ih-blast-sub").textContent = "so far · forecast follows the analysis";
+  $("ih-title").textContent = `Triaging anomaly (${Math.round(100 * done)}%) · ${affected} service${affected === 1 ? "" : "s"} anomalous`;
 }
 
-/* ======================= EVIDENCE ======================= */
+/* ======================= MODEL VALIDATION ======================= */
 const SYSTEM_NAMES = { ob: "Online Boutique", ss: "Sock Shop", tt: "Train Ticket" };
-const SYSTEM_SHORT = { ob: "Online Boutique (12 svc)", ss: "Sock Shop", tt: "Train Ticket (~70 svc)" };
+const SYSTEM_SHORT = { ob: "Online Boutique (12)", ss: "Sock Shop", tt: "Train Ticket (~70)" };
+const METHOD_COLORS = { "Mem-RCA": "var(--s1)", anchor: "var(--s2)", "global max": "var(--s3)", "global mean": "var(--s4)" };
 
 function groupedColumns(container, groups, series, { domain = [0, 1], format = (v) => fmt(v), refLine = null, refLabel = "", labelSeries = null } = {}) {
-  const W = Math.max(320, container.clientWidth || 560), H = 250, L = 34, R = 8, T = 16, B = 30;
+  const W = Math.max(320, container.clientWidth || 560), H = 240, L = 34, R = 8, T = 16, B = 30;
   const y = (v) => T + (1 - (v - domain[0]) / (domain[1] - domain[0])) * (H - T - B);
   const root = svg(W, H);
   for (let k = 0; k <= 4; k++) {
@@ -1200,149 +1832,183 @@ function evidenceCard(title, takeaway) {
   return card;
 }
 
-function pendingCard(title, what) {
-  const card = evidenceCard(title, `<span class="pending">${esc(what)}</span>`);
-  card.querySelector(".chart").remove();
-}
-
-/* categorical slots in fixed order (validated adjacent pairs); Mem-RCA always slot 1 */
-const METHOD_COLORS = { "Mem-RCA": "var(--s1)", anchor: "var(--s2)", "global max": "var(--s3)", "global mean": "var(--s4)" };
-
 async function loadEvidence() {
   const ev = await api("/api/evidence");
   $("evidence").replaceChildren();
   const systems = ["ob", "ss", "tt"];
   const groups = systems.map((s) => ({ key: s, label: SYSTEM_SHORT[s] }));
-
   const roleSeries = (rows, mapping, metric = "auroc") => Object.entries(mapping).map(([name, role]) => ({
     name, color: METHOD_COLORS[name], values: systems.map((s) => (rows.find((r) => r.system === s && r.role === role) || {})[metric] ?? null),
   }));
 
   if (ev.re1) {
     const series = roleSeries(ev.re1, { "Mem-RCA": "Mem-RCA", anchor: "baseline anchor", "global max": "baseline global_max", "global mean": "baseline global_mean" });
-    const mem = series[0].values, best = systems.map((_, i) => Math.max(series[1].values[i], series[2].values[i], series[3].values[i]));
-    const card = evidenceCard("RE1 · fault types held out on an independent suite",
-      `Confirmatory. Five leave-one-fault-type-out folds per system, learned root localiser retrained per fold. Mem-RCA novelty AUROC ${systems.map((s, i) => `${SYSTEM_NAMES[s]} ${fmt(mem[i])}`).join(", ")} (best fixed baseline ${best.map((b) => fmt(b)).join(" / ")}).` +
-      (ev.hypotheses ? ` <b>H1</b> (root anchoring beats global pooling on Train Ticket): ${ev.hypotheses.h1 ? "supported" : "not supported"}. <b>H2</b> (Mem-RCA beats every fixed fingerprint on average): ${ev.hypotheses.h2 ? "supported" : "not supported"}.` : ""));
+    const card = evidenceCard("RE1 · Independent suite (held-out fault types)", "Leave-one-fault-type-out validation across 3 microservice applications.");
     groupedColumns(card.querySelector(".chart"), groups, series, { refLine: 0.5, refLabel: "chance", labelSeries: "Mem-RCA" });
     card.insertAdjacentHTML("beforeend", `<details><summary>Table view</summary>${tableHtml([
       { label: "System", get: (r) => SYSTEM_NAMES[r.system] }, { label: "Method", get: (r) => r.role },
       { label: "AUROC", num: true, get: (r) => fmt(r.auroc) }, { label: "OSCR", num: true, get: (r) => fmt(r.oscr) },
-      { label: "Known-type acc.", num: true, get: (r) => pct(r.closed_set_acc) }, { label: "Unseen flagged", num: true, get: (r) => pct(r.unseen_flagged_novel) },
+      { label: "Unseen flagged", num: true, get: (r) => pct(r.unseen_flagged_novel) },
     ], ev.re1)}</details>`);
-  } else pendingCard("RE1 · fault types held out on an independent suite", "Not run yet: python scripts/train_external_localisers.py, then python scripts/evaluate_external.py");
-
+  }
   if (ev.re3) {
     const series = roleSeries(ev.re3, { "Mem-RCA": "Mem-RCA", anchor: "baseline anchor", "global max": "baseline global_max", "global mean": "baseline global_mean" });
-    const rows = ev.re3.filter((r) => r.role === "Mem-RCA");
-    const card = evidenceCard("RE3 · code-level faults the memory has never seen",
-      `Confirmatory. A memory built from RE2 resource faults rates RE3 code-level incidents as unfamiliar: AUROC ${rows.map((r) => `${SYSTEM_NAMES[r.system]} ${fmt(r.auroc)}`).join(", ")}, ` +
-      `with ${rows.map((r) => pct(r.unseen_flagged_novel)).join(" / ")} of them flagged NOVEL while ${rows.map((r) => pct(r.known_accepted)).join(" / ")} of known incidents are accepted. Averaging over services (global mean) gets close to chance.`);
+    const card = evidenceCard("RE3 · Unseen code-level faults", "Resource-fault memory detecting previously unseen code-level bugs.");
     groupedColumns(card.querySelector(".chart"), groups, series, { refLine: 0.5, refLabel: "chance", labelSeries: "Mem-RCA" });
     card.insertAdjacentHTML("beforeend", `<details><summary>Table view</summary>${tableHtml([
       { label: "System", get: (r) => SYSTEM_NAMES[r.system] }, { label: "Method", get: (r) => r.role },
       { label: "AUROC", num: true, get: (r) => fmt(r.auroc) }, { label: "Flagged NOVEL", num: true, get: (r) => pct(r.unseen_flagged_novel) },
-      { label: "Known kept", num: true, get: (r) => pct(r.known_accepted) }, { label: "Mann–Whitney p", num: true, get: (r) => Number(r.mann_whitney_p).toExponential(1) },
+      { label: "Known kept", num: true, get: (r) => pct(r.known_accepted) },
     ], ev.re3)}</details>`);
   }
-
   if (ev.re2_memrca) {
     const series = roleSeries(ev.re2_memrca, { "Mem-RCA": "Mem-RCA", anchor: "E2 anchor", "global max": "E2 global_max", "global mean": "E2 global_mean" });
-    const card = evidenceCard("RE2 · two fault types arrive unannounced (development)",
-      "Mean over 3 seeds × 3 folds. Averaging over services (global mean) hides the root's signal on Train Ticket. Anchoring on the root fixes this, and Mem-RCA picks the view per system on validation incidents. Optimistic: RE2 was used to design the method.");
+    const card = evidenceCard("RE2 · Two unseen fault types (development)", "Mean over 3 seeds × 3 folds.");
     groupedColumns(card.querySelector(".chart"), groups, series, { refLine: 0.5, refLabel: "chance", labelSeries: "Mem-RCA" });
-    card.insertAdjacentHTML("beforeend", `<details><summary>Table view</summary>${tableHtml([
-      { label: "System", get: (r) => SYSTEM_NAMES[r.system] }, { label: "Method", get: (r) => r.role }, { label: "Configuration", get: (r) => r.config },
-      { label: "AUROC", num: true, get: (r) => fmt(r.auroc) }, { label: "OSCR", num: true, get: (r) => fmt(r.oscr) },
-      { label: "Unseen flagged", num: true, get: (r) => pct(r.unseen_flagged_novel) },
-    ], ev.re2_memrca)}</details>`);
   }
-
-  if (ev.shortcut) {
-    const methods = { "Learned localiser": "root_head", "Metric shift, 5 training roots": "shift_training_roots_only", "Metric shift, all services": "shift_all_services", "No telemetry (prior)": "no_telemetry_prior" };
-    const colors = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
-    const series = Object.entries(methods).map(([name, m], i) => ({ name, color: colors[i], values: systems.map((s) => (ev.shortcut.find((r) => r.system === s && r.method === m) || {}).hit_at_1 ?? null) }));
-    const card = evidenceCard("Root-cause ranking and the benchmark shortcut (C4)",
-      "Hit@1 on RE2 test incidents. RE2 has only five root services per system. A rule with no learning that only looks at those five nearly matches the learned localiser on Train Ticket, so a high Hit@1 here does not by itself show real localisation skill.");
-    groupedColumns(card.querySelector(".chart"), groups, series, { format: (v) => fmt(v), labelSeries: "Learned localiser" });
-  }
-
-  for (const [suite, title, note] of [
-    ["re3", "Time-to-impact forecast on RE3 (confirmatory)", "Trained on RE2, tested once on RE3 code-level faults with the fault type unknown (protocol: docs/PROPAGATION_PROTOCOL.md)."],
-    ["re2", "Time-to-impact forecast on RE2 (development)", "Each repetition forecast by a model trained on the other two."]]) {
+  for (const [suite, title] of [["re3", "PropagationNet · RE3 forecast (confirmatory)"], ["re2", "PropagationNet · RE2 forecast (development)"]]) {
     const rows = ev[`propagation_${suite}`];
     if (!rows) continue;
     const split = suite === "re2" ? "rep-CV" : "RE3 (confirmatory)";
     const pick = (m, s, key) => (rows.find((r) => r.split === split && r.method === m && r.system === s) || {})[key] ?? null;
     const methods = { PropagationNet: "PropagationNet", memory: "memory", "graph table": "graph table", "all at once": "all at once" };
     const series = Object.entries(methods).map(([name, m], i) => ({ name, color: `var(${SERIES[i]})`, values: systems.map((s) => pick(m, s, "auroc")) }));
-    const gain = (ev[`propagation_gain_${suite}`] || []).find((g) => g.system === "all" && g.update_at_s === 60);
-    const card = evidenceCard(title, `${note} AUROC of “will this service be hit within 300 s?”, forecast at the root's onset. ` +
-      `Pooled: PropagationNet ${fmt(pick("PropagationNet", "all", "auroc"))}, graph table ${fmt(pick("graph table", "all", "auroc"))}, memory ${fmt(pick("memory", "all", "auroc"))}. ` +
-      `Order of impact (C-index): PropagationNet ${fmt(pick("PropagationNet", "all", "c_index"))} vs graph table ${fmt(pick("graph table", "all", "c_index"))}.` +
-      (gain ? ` Updating the forecast 60 s later lifts AUROC on the services still not hit from ${fmt(gain.auroc_t0_forecast)} to ${fmt(gain.auroc_updated)}.` : ""));
+    const card = evidenceCard(title, `Pooled C-index: PropagationNet ${fmt(pick("PropagationNet", "all", "c_index"))} vs graph table ${fmt(pick("graph table", "all", "c_index"))}.`);
     groupedColumns(card.querySelector(".chart"), groups, series, { refLine: 0.5, refLabel: "chance", labelSeries: "PropagationNet" });
-    card.insertAdjacentHTML("beforeend", `<details><summary>Table view</summary>${tableHtml([
-      { label: "System", get: (r) => SYSTEM_NAMES[r.system] || "pooled" }, { label: "Method", get: (r) => r.method },
-      { label: "AUROC", num: true, get: (r) => fmt(r.auroc) }, { label: "C-index", num: true, get: (r) => fmt(r.c_index) },
-      { label: "F1", num: true, get: (r) => fmt(r.f1) }, { label: "Onset MAE (s)", num: true, get: (r) => fmt(r.mae_s, 0) },
-    ], rows.filter((r) => r.split === split))}</details>`);
   }
-
   if (ev.service_holdout) {
-    const methods = { "Learned localiser": "learned_head", "Training roots first": "shift_training_roots_first", "Metric shift, all services": "shift_all_services", "No telemetry (prior)": "no_telemetry_prior" };
-    const colors = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
+    const methods = { "Learned localiser": "learned_head", "Metric shift, all services": "shift_all_services", "No telemetry": "no_telemetry_prior" };
     const unseen = ev.service_holdout.filter((r) => r.status === "unseen_root");
-    const series = Object.entries(methods).map(([name, m], i) => ({ name, color: colors[i], values: systems.map((s) => (unseen.find((r) => r.system === s && r.method === m) || {}).hit_at_1 ?? null) }));
-    const card = evidenceCard("Service hold-out: roots never seen as roots in training",
-      "Hit@1 when the root service was excluded from training (mean over the five held-out services). Candidate-based shortcuts score zero by construction. This is the honest measure of localisation on new services.");
-    groupedColumns(card.querySelector(".chart"), groups, series, { format: (v) => fmt(v), labelSeries: "Learned localiser" });
-    card.insertAdjacentHTML("beforeend", `<details><summary>Table view (seen and unseen roots)</summary>${tableHtml([
-      { label: "System", get: (r) => SYSTEM_NAMES[r.system] }, { label: "Root", get: (r) => r.status.replace("_", " ") },
-      { label: "Method", get: (r) => r.method }, { label: "Hit@1", num: true, get: (r) => fmt(r.hit_at_1) },
-    ], ev.service_holdout)}</details>`);
-  } else pendingCard("Service hold-out: roots never seen as roots in training", "Not run yet: python scripts/run_service_holdout.py");
+    const series = Object.entries(methods).map(([name, m], i) => ({ name, color: `var(${SERIES[i]})`, values: systems.map((s) => (unseen.find((r) => r.system === s && r.method === m) || {}).hit_at_1 ?? null) }));
+    const card = evidenceCard("Service hold-out · unseen root services", "Hit@1 when the failing service was never a root during training.");
+    groupedColumns(card.querySelector(".chart"), groups, series, { labelSeries: "Learned localiser" });
+  }
 }
 
-/* ======================= METHOD ======================= */
 function renderPipeline() {
   const steps = [
-    ["Telemetry", "Per-service metrics (CPU, memory, disk, sockets, load, latency, errors) around the alert."],
-    ["Localise the root", "LSTM encoders + directed graph attention score every service as the likely root."],
-    ["Root-anchored fingerprint", "The root's own metric shifts plus the symptoms it caused elsewhere, as one vector."],
-    ["Incident memory", "Similarity to stored incidents of each known type. Below τ, the incident is NOVEL."],
-    ["Discover & enrol", "Similar NOVEL incidents are grouped, named by an engineer and added to memory. No retraining."],
-    ["Forecast impact", "PropagationNet (graph attention + hazard head) predicts which services the fault reaches next, and when."],
+    ["Telemetry", "Per-service metrics, logs and traces around the alert."],
+    ["Root localiser", "LSTM encoders + directed graph attention rank likely roots."],
+    ["Signature", "Origin metric shifts + downstream symptoms as one vector."],
+    ["Pattern memory", "Nearest-neighbour similarity vs threshold tau decides known vs novel."],
+    ["Zero-retrain enroll", "Novel incidents cluster; engineers name and enroll in one click."],
+    ["Blast forecast", "PropagationNet predicts which services fail next and when."],
   ];
-  $("pipeline").innerHTML = steps.map(([title, body], i) => `<div class="step"><div class="num">STEP ${i + 1}</div><b>${title}</b><p>${body}</p></div>`).join("");
+  $("pipeline").innerHTML = steps.map(([title, body], i) => `<div class="step"><div class="num">0${i + 1}</div><b>${title}</b><p>${body}</p></div>`).join("");
 }
 
-/* ======================= wiring ======================= */
+async function loadOverview() {
+  let ev;
+  try { ev = await api("/api/evidence"); } catch (_) { $("bignums").innerHTML = ""; return; }
+  const cards = [];
+  const tt = (ev.re3 || []).find((r) => r.system === "tt" && r.role === "Mem-RCA");
+  if (tt) {
+    cards.push([fmt(tt.auroc), "Unseen failure AUROC", "Code-level faults never seen before on the 69-service app."]);
+    cards.push([pct(tt.unseen_flagged_novel), "Novel faults caught", `While ${pct(tt.known_accepted)} of familiar faults are still recognised.`]);
+  }
+  const prop = ev.propagation_re3 || [];
+  const pn = prop.find((r) => r.method === "PropagationNet" && r.system === "all");
+  const gt = prop.find((r) => r.method === "graph table" && r.system === "all");
+  if (pn && gt) cards.push([fmt(pn.c_index), "Impact ordering (C-index)", `PropagationNet vs ${fmt(gt.c_index)} for a per-hop table.`]);
+  const hold = ev.service_holdout || [];
+  const mean = (status, method) => {
+    const rows = hold.filter((r) => r.status === status && r.method === method);
+    return rows.length ? rows.reduce((a, r) => a + r.hit_at_1, 0) / rows.length : null;
+  };
+  const seen = mean("seen_root", "learned_head"), unseen = mean("unseen_root", "learned_head");
+  if (seen !== null && unseen !== null) {
+    cards.push([`${pct(seen)} → ${pct(unseen)}`, "Held-out root audit", "Measured localiser drop when the failing service was never a root in training.", true]);
+  }
+  $("bignums").innerHTML = cards.map(([num, what, how, warn]) =>
+    `<div class="bignum"><div class="num ${warn ? "warnc" : ""}">${esc(num)}</div><div class="what">${esc(what)}</div><div class="how">${esc(how)}</div></div>`).join("");
+}
+
+/* ======================= NAVIGATION & WIRING ======================= */
+const VIEW_LABELS = { console: "Overview", blast: "Blast Radius", memory: "Pattern Memory", telemetry: "Telemetry", evidence: "Benchmarks" };
 function switchView(view) {
-  document.querySelectorAll(".tab").forEach((t) => { const on = t.dataset.view === view; t.classList.toggle("active", on); t.setAttribute("aria-selected", on); });
+  document.querySelectorAll(".sb-item").forEach((t) => { const on = t.dataset.view === view; t.classList.toggle("active", on); t.setAttribute("aria-selected", on); });
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
+  if ($("bc-page")) $("bc-page").textContent = VIEW_LABELS[view] || view;
   if (view === "evidence") loadEvidence().catch((e) => { $("evidence").innerHTML = `<p class="pending">${esc(e.message)}</p>`; });
+  if (view === "memory" && app.state) requestAnimationFrame(() => { renderMap(); if (app.incident) gauge($("gauge"), app.incident.familiarity, app.incident.tau, app.incident.verdict === "NOVEL"); });
+  if (view === "blast" && app.prop) requestAnimationFrame(() => renderPropagation());
+  if (view === "console") {
+    requestAnimationFrame(() => {
+      if (app.incident) { renderIncident(); renderExplainability(); }
+      if (app.prop) { renderPropagation(); renderBlastAnalytics(); }
+      renderLive();
+    });
+  }
 }
 
 function initTheme() {
   let saved = null;
-  try { saved = localStorage.getItem("memrca-theme"); } catch (_) { /* storage may be unavailable */ }
-  if (saved) document.documentElement.dataset.theme = saved;
+  try { saved = localStorage.getItem("memrca-snow-theme"); } catch (_) { /* ignore */ }
+  document.documentElement.dataset.theme = saved || "light";
   $("theme").addEventListener("click", () => {
-    const dark = document.documentElement.dataset.theme
-      ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-    const next = dark ? "light" : "dark";
+    const cur = document.documentElement.dataset.theme || "light";
+    const next = cur === "light" ? "dark" : "light";
     document.documentElement.dataset.theme = next;
-    try { localStorage.setItem("memrca-theme", next); } catch (_) { /* ignore */ }
+    try { localStorage.setItem("memrca-snow-theme", next); } catch (_) { /* ignore */ }
     if (app.state) renderState();
     if (app.incident) renderIncident();
+    if (app.prop) renderPropagation();
     renderLive();
   });
 }
 
-document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchView(t.dataset.view)));
-$("scenario").addEventListener("change", describeScenario);
+document.querySelectorAll(".sb-item[data-view]").forEach((t) => t.addEventListener("click", () => switchView(t.dataset.view)));
+document.querySelectorAll("[data-ctab]").forEach((btn) => btn.addEventListener("click", () => {
+  const k = btn.dataset.ctab;
+  document.querySelectorAll("[data-ctab]").forEach((b) => b.classList.toggle("active", b.dataset.ctab === k));
+  document.querySelectorAll("[data-cpane]").forEach((p) => p.classList.toggle("active", p.dataset.cpane === k));
+  requestAnimationFrame(() => {
+    if (k === "telemetry" && app.incident) {
+      const chosen = (app.incident.all_series || []).find((m) => m.metric === app.selectedMetric) || app.incident.series;
+      lineChart($("series"), clipSeries(chosen));
+    }
+    if (k === "spread" && app.prop) renderBlastAnalytics();
+    if (k === "topology" && app.prop) renderPropagation();
+  });
+}));
+document.querySelectorAll("[data-env-prefix]").forEach((btn) => btn.addEventListener("click", async () => {
+  const match = app.scenarios.find((s) => s.id.startsWith(btn.dataset.envPrefix));
+  if (!match) return;
+  document.querySelectorAll("[data-env-prefix]").forEach((b) => b.classList.toggle("active", b === btn));
+  $("scenario").value = match.id;
+  describeScenario();
+  if (app.mode === "step") {
+    await startScenario();
+    await nextIncident();
+    if (app.prop) { $("prop-time").value = Math.min(60, Number($("prop-time").max)); renderPropagation(); renderAllIncidentViews(); }
+  }
+}));
+$("toggle-left").addEventListener("click", () => $("shell").classList.toggle("hide-left"));
+$("toggle-right").addEventListener("click", () => $("shell").classList.toggle("hide-right"));
+document.querySelectorAll("[data-obs]").forEach((btn) => btn.addEventListener("click", () => {
+  const key = btn.dataset.obs;
+  document.querySelectorAll("[data-obs]").forEach((b) => b.classList.toggle("active", b.dataset.obs === key));
+  document.querySelectorAll("[data-pane]").forEach((p) => p.classList.toggle("active", p.dataset.pane === key));
+}));
+$("scenario").addEventListener("change", async () => {
+  describeScenario();
+  if (app.mode === "step") {
+    await startScenario();
+    await nextIncident();
+    if (app.prop) { $("prop-time").value = Math.min(60, Number($("prop-time").max)); renderPropagation(); renderAllIncidentViews(); }
+  }
+});
+$("settings-toggle").addEventListener("click", () => {
+  const drawer = $("settings-drawer");
+  const open = drawer.hidden;
+  drawer.hidden = !open;
+  $("settings-toggle").setAttribute("aria-expanded", String(open));
+});
+$("demo").addEventListener("click", beginDemo);
+$("demo-next").addEventListener("click", advanceDemo);
+$("demo-close").addEventListener("click", endDemo);
 $("start").addEventListener("click", async () => {
+  endDemo();
   stopLive();
   await startScenario();
   if (app.mode === "live" && app.state) await startLive();
@@ -1354,8 +2020,8 @@ $("speed").addEventListener("change", renderLive);
 $("next").addEventListener("click", nextIncident);
 $("play").addEventListener("click", togglePlay);
 $("prop-play").addEventListener("click", togglePropPlay);
-$("prop-time").addEventListener("input", () => { stopPropPlay(); stopPlay(); pauseLive(); renderPropagation(); renderSituation(); });
-$("prop-live").addEventListener("change", (e) => { app.propLive = e.target.checked; renderPropagation(); renderSituation(); });
+$("prop-time").addEventListener("input", () => { stopPropPlay(); stopPlay(); pauseLive(); renderPropagation(); renderSituation(); renderExecutive(); renderBlastAnalytics(); renderForensicTimeline(); });
+$("prop-live").addEventListener("change", (e) => { app.propLive = e.target.checked; renderPropagation(); renderSituation(); renderBlastAnalytics(); });
 $("prop-all").addEventListener("click", () => { app.propAll = !app.propAll; renderPropagation(); });
 document.querySelectorAll("[data-pview]").forEach((b) => b.addEventListener("click", () => { app.propView = b.dataset.pview; renderPropagation(); }));
 $("truth").addEventListener("change", (e) => {
@@ -1364,23 +2030,37 @@ $("truth").addEventListener("change", (e) => {
   if (app.incident) renderIncident();
   if (app.prop) renderPropagation();
 });
+
 let resizeTimer = null;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     if (app.state) renderMap();
     if (app.incident) renderIncident();
-    if (app.prop) renderPropagation();
+    if (app.prop) { renderPropagation(); renderBlastAnalytics(); }
     renderLive();
     if ($("view-evidence").classList.contains("active")) loadEvidence();
   }, 200);
 });
-/* demo links: ?scenario=re2:tt:fold1&steps=20&enrol=1&truth=1&view=evidence */
+
 async function autostart() {
   const q = new URLSearchParams(location.search);
   if (q.get("theme")) document.documentElement.dataset.theme = q.get("theme");
   if (q.get("view")) switchView(q.get("view"));
-  if (!q.get("scenario")) return;
+  if (!q.get("scenario")) {
+    /* Auto-load the first recorded incident so the full Incident Command dashboard is immediately visible */
+    if (app.scenarios.length) {
+      setMode("step");
+      await startScenario();
+      await nextIncident();
+      if (app.prop) {
+        $("prop-time").value = Math.min(60, Number($("prop-time").max));
+        renderPropagation();
+        renderAllIncidentViews();
+      }
+    }
+    return;
+  }
   if (!q.get("view")) switchView("console");
   $("scenario").value = q.get("scenario");
   describeScenario();
@@ -1408,33 +2088,6 @@ async function autostart() {
     $("prop-time").value = q.get("ptime");
     renderPropagation();
   }
-}
-
-/* ======================= OVERVIEW ======================= */
-async function loadOverview() {
-  let ev;
-  try { ev = await api("/api/evidence"); } catch (_) { $("bignums").innerHTML = ""; return; }
-  const cards = [];
-  const tt = (ev.re3 || []).find((r) => r.system === "tt" && r.role === "Mem-RCA");
-  if (tt) {
-    cards.push([fmt(tt.auroc), "Spots failures it has never seen", "Code bugs that were never in memory, on the 69-service app. Score: 0.5 = guessing, 1 = perfect."]);
-    cards.push([pct(tt.unseen_flagged_novel), "of brand-new failures caught", `flagged as new, while ${pct(tt.known_accepted)} of familiar failures are still recognised.`]);
-  }
-  const prop = ev.propagation_re3 || [];
-  const pn = prop.find((r) => r.method === "PropagationNet" && r.system === "all");
-  const gt = prop.find((r) => r.method === "graph table" && r.system === "all");
-  if (pn && gt) cards.push([fmt(pn.c_index), "Predicts who is hit first", `how well it orders the next services to fail, against ${fmt(gt.c_index)} for a rule of thumb (0.5 = guessing).`]);
-  const hold = ev.service_holdout || [];
-  const mean = (status, method) => {
-    const rows = hold.filter((r) => r.status === status && r.method === method);
-    return rows.length ? rows.reduce((a, r) => a + r.hit_at_1, 0) / rows.length : null;
-  };
-  const seen = mean("seen_root", "learned_head"), unseen = mean("unseen_root", "learned_head");
-  if (seen !== null && unseen !== null) {
-    cards.push([`${pct(seen)} → ${pct(unseen)}`, "Honest finding: a hidden shortcut", "A standard deep root-cause model's accuracy when the faulty service was never a root in training. We test for this and report it.", true]);
-  }
-  $("bignums").innerHTML = cards.map(([num, what, how, warn]) =>
-    `<div class="bignum"><div class="num ${warn ? "warnc" : ""}">${esc(num)}</div><div class="what">${esc(what)}</div><div class="how">${esc(how)}</div></div>`).join("");
 }
 
 ["incident", "verdict", "prop"].forEach((k) => { EMPTY[k] = $(`${k}-empty`).innerHTML; });

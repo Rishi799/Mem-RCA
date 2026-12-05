@@ -1,194 +1,463 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mem-RCA · Incident intelligence</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232a78d6'/%3E%3Ccircle cx='16' cy='16' r='5' fill='white'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='white' stroke-width='2' stroke-dasharray='4 3'/%3E%3C/svg%3E">
+  <title>Mem-RCA · Incident Intelligence</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='10' fill='%231C1C1C'/%3E%3Ccircle cx='16' cy='16' r='5' fill='white'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="console.css">
 </head>
-<body class="mode-live">
-  <header class="topbar">
-    <div class="brand">
-      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7"/><circle cx="16" cy="16" r="5"/><circle cx="16" cy="16" r="10" class="ring"/></svg>
-      <div>
-        <div class="brand-name">Mem-RCA</div>
-        <div class="brand-sub">Incident intelligence for microservices</div>
+<body class="mode-step">
+  <div class="shell" id="shell">
+    <!-- ======================= LEFT SIDEBAR (212px · SnowUI) ======================= -->
+    <aside class="sidebar" id="left-sidebar" aria-label="Primary navigation">
+      <div class="sb-brand">
+        <span class="sb-avatar" aria-hidden="true">M</span>
+        <span class="sb-brand-name">Mem-RCA</span>
       </div>
-    </div>
-    <nav class="tabs" role="tablist">
-      <button role="tab" class="tab active" data-view="console" aria-selected="true">Incidents</button>
-      <button role="tab" class="tab" data-view="evidence" aria-selected="false">Model insights</button>
-    </nav>
-    <span class="status-pill" id="status-pill"><i></i><span>Idle</span></span>
-    <button class="icon-btn" id="theme" title="Switch light/dark theme" aria-label="Switch light/dark theme">◐</button>
-  </header>
 
-  <main>
-    <!-- ======================= INCIDENTS ======================= -->
-    <section class="view active" id="view-console">
-      <div class="controls card">
-        <label class="field grow">
-          <span>Environment</span>
-          <select id="scenario"></select>
-        </label>
-        <div class="buttons">
-          <div class="seg" role="group" aria-label="Mode">
-            <button data-mode="live" class="active" title="Stream the recorded telemetry like a monitoring dashboard">Live monitoring</button>
-            <button data-mode="step" title="Open one recorded incident at a time">Step-through</button>
+      <div class="sb-section">
+        <div class="sb-group-head">
+          <span class="sb-group-label active">Environments</span>
+        </div>
+        <button type="button" class="sb-quick" data-env-prefix="re2:ob"><i class="sb-dot"></i><span>Online Boutique</span></button>
+        <button type="button" class="sb-quick" data-env-prefix="re2:ss"><i class="sb-dot"></i><span>Sock Shop</span></button>
+        <button type="button" class="sb-quick" data-env-prefix="re2:tt"><i class="sb-dot"></i><span>Train Ticket</span></button>
+      </div>
+
+      <div class="sb-section">
+        <span class="sb-section-title">Dashboards</span>
+        <nav class="sb-nav" role="tablist" aria-label="Workspace views">
+          <button type="button" role="tab" class="sb-item active" data-view="console" aria-selected="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 3a7 7 0 1 0 7 7h-7V3Z"/><path d="M13 3.6A7 7 0 0 1 16.4 7H13V3.6Z"/></svg>
+            <span>Overview</span>
+          </button>
+          <button type="button" role="tab" class="sb-item" data-view="blast" aria-selected="false">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="2.5"/><circle cx="4" cy="5" r="1.8"/><circle cx="16" cy="5" r="1.8"/><circle cx="15.5" cy="15" r="1.8"/><circle cx="4.5" cy="15" r="1.8"/><path d="M5.5 6.2 8.2 8.4M14.5 6.2 11.8 8.4M14 13.7 11.8 11.7M6 13.7 8.2 11.7"/></svg>
+            <span>Blast Radius</span>
+          </button>
+          <button type="button" role="tab" class="sb-item" data-view="memory" aria-selected="false">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><circle cx="14" cy="14" r="3"/></svg>
+            <span>Pattern Memory</span>
+            <span class="sb-badge" id="tab-memory-count" hidden></span>
+          </button>
+          <button type="button" role="tab" class="sb-item" data-view="telemetry" aria-selected="false">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 13h3l2-6 3 9 2-5h4"/></svg>
+            <span>Telemetry</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sb-section">
+        <span class="sb-section-title">Evaluation</span>
+        <nav class="sb-nav">
+          <button type="button" role="tab" class="sb-item" data-view="evidence" aria-selected="false">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 16V9M10 16V4M16 16v-5"/></svg>
+            <span>Benchmarks</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sb-footer">
+        <div class="sb-status" id="status-pill"><i></i><span>Ready</span></div>
+        <button type="button" class="sb-demo-btn" id="demo" disabled>Guided Walkthrough</button>
+      </div>
+    </aside>
+
+    <!-- ======================= CENTER WORKSPACE ======================= -->
+    <div class="center-col">
+      <!-- TOP HEADER (68px · SnowUI) -->
+      <header class="header">
+        <div class="hdr-left">
+          <button type="button" class="icon-btn" id="toggle-left" title="Toggle left sidebar" aria-label="Toggle left sidebar">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M7.5 4v12"/></svg>
+          </button>
+          <div class="breadcrumb">
+            <span class="bc-muted">Dashboards</span>
+            <span class="bc-sep">/</span>
+            <span class="bc-active" id="bc-page">Overview</span>
+            <span class="bc-sep">/</span>
+            <span class="bc-id" id="ih-id">INC-0001</span>
           </div>
-          <button class="btn primary" id="start">Start monitoring</button>
-          <button class="btn live-only" id="live-pause" disabled>❚❚ Pause</button>
-          <button class="btn live-only" id="live-skip" disabled title="Jump to the next event: the alert, the analysis, or the end of the incident">⏭ Skip ahead</button>
-          <label class="speed live-only"><span>Speed</span>
-            <select id="speed" aria-label="Replay speed"><option value="5">5×</option><option value="10" selected>10×</option><option value="30">30×</option><option value="60">60×</option></select>
+        </div>
+
+        <div class="hdr-right">
+          <select id="scenario" class="hdr-select" aria-label="Scenario"></select>
+          <button type="button" class="btn primary step-only" id="next" disabled>Next Incident</button>
+          <button type="button" class="btn step-only" id="play" disabled>Auto</button>
+          <button type="button" class="btn primary live-only" id="start">Start Stream</button>
+          <button type="button" class="btn live-only" id="live-pause" disabled>Pause</button>
+          <button type="button" class="btn live-only" id="live-skip" disabled>Skip</button>
+
+          <button type="button" class="icon-btn" id="theme" title="Switch Light / Dark mode" aria-label="Toggle theme">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="3.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="settings-toggle" title="Session settings" aria-expanded="false" aria-controls="settings-drawer">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="2.5"/><path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="toggle-right" title="Toggle right sidebar" aria-label="Toggle right sidebar">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M12.5 4v12"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Collapsible Settings Drawer -->
+      <div class="settings-drawer" id="settings-drawer" hidden>
+        <div class="settings-grid">
+          <div class="setting">
+            <span class="s-label">Replay mode</span>
+            <div class="seg" role="group" aria-label="Replay mode">
+              <button type="button" data-mode="step" class="active">Incident Explorer</button>
+              <button type="button" data-mode="live">Live Stream</button>
+            </div>
+          </div>
+          <label class="setting live-only">
+            <span class="s-label">Stream speed</span>
+            <select id="speed"><option value="5">5×</option><option value="10" selected>10×</option><option value="30">30×</option><option value="60">60×</option></select>
           </label>
-          <button class="btn step-only" id="next" disabled>Next incident</button>
-          <button class="btn step-only" id="play" disabled>▶ Auto</button>
-          <label class="toggle" title="Reveal the recorded ground truth and score every decision"><input type="checkbox" id="truth" aria-label="Evaluation mode"> <span>Evaluation mode</span></label>
+          <div class="setting">
+            <span class="s-label">Ground truth</span>
+            <label class="check"><input type="checkbox" id="truth"> <span>Evaluation mode (show actual labels)</span></label>
+          </div>
+          <div class="setting wide">
+            <span class="s-label">Pipeline configuration</span>
+            <p class="scenario-desc" id="scenario-desc"></p>
+            <div class="config-ledger" id="config"></div>
+          </div>
         </div>
-        <p class="scenario-desc" id="scenario-desc"></p>
-        <div class="config-chips" id="config"></div>
-        <div class="progress" aria-hidden="true"><i id="progress"></i></div>
       </div>
+      <div class="progress-rail" aria-hidden="true"><i id="progress"></i></div>
 
-      <div class="kpis" id="kpis"></div>
-
-      <section class="card incident-header" id="situation" hidden>
-        <div class="ih-top">
-          <span class="ih-id" id="ih-id"></span>
-          <h2 id="ih-title"></h2>
-          <div class="ih-badges" id="ih-badges"></div>
-        </div>
-        <div class="ih-grid">
-          <div class="ih-field"><span class="ih-label">Root cause</span><b id="ih-root"></b><span id="ih-root-sub"></span></div>
-          <div class="ih-field"><span class="ih-label">Diagnosis</span><b id="ih-diag"></b><span id="ih-diag-sub"></span></div>
-          <div class="ih-field"><span class="ih-label">Blast radius</span><b id="ih-blast"></b><span id="ih-blast-sub"></span></div>
-        </div>
-      </section>
-
-      <section class="card health live-only" id="health">
-        <header class="card-head">
-          <h2>Service health</h2>
-          <span class="muted small" id="health-sub">Press Start monitoring to stream the recorded telemetry</span>
-        </header>
-        <div class="health-grid">
-          <div>
-            <div class="tiles" id="tiles"></div>
-            <h3>Most anomalous service <span class="muted small">anomaly level, 1.0 = alert threshold</span></h3>
-            <div class="chart" id="health-chart"></div>
-          </div>
-          <div class="feed-box">
-            <h3>Activity</h3>
-            <ol class="feed" id="feed"><li class="muted small">No activity yet.</li></ol>
-          </div>
-        </div>
-        <p class="muted small live-note">Replaying recorded telemetry from the RCAEval benchmark. Everything on screen uses only data up to the replay clock.</p>
-      </section>
-
-
-      <article class="card" id="propagation-card">
-        <header class="card-head">
-          <h2>Blast radius forecast</h2>
-          <span class="muted small" id="prop-sub">Which services will be affected next, and when</span>
-        </header>
-        <div id="prop-empty" class="empty"><p>Open an incident to see which services the failure is expected to reach, and when.</p></div>
-        <div id="prop-body" hidden>
-          <div class="prop-controls">
-            <button class="btn primary" id="prop-play">▶ Play</button>
-            <input type="range" id="prop-time" min="0" max="300" step="10" value="0" aria-label="Seconds since the failure started">
-            <span class="prop-clock" id="prop-clock">+0 s</span>
-            <label class="toggle" title="Refresh the forecast every 10 s with the data seen so far"><input type="checkbox" id="prop-live"> <span>Update forecast every 10 s</span></label>
-            <div class="seg" role="group" aria-label="Forecast view">
-              <button data-pview="graph">Dependency graph</button>
-              <button data-pview="list">Grouped list</button>
+      <!-- MAIN SCROLLING CONTENT -->
+      <main class="content">
+        <!-- Guided Walkthrough Banner -->
+        <section class="block demo-bar" id="demo-panel" hidden>
+          <div class="demo-head">
+            <div><span class="eyebrow">Guided Walkthrough</span><h3 id="demo-stage" aria-live="polite"></h3></div>
+            <div class="demo-actions">
+              <button class="btn primary sm" id="demo-next" type="button">Show diagnosis</button>
+              <button class="btn sm" id="demo-close" type="button">Exit</button>
             </div>
           </div>
-          <div class="prop-story" id="prop-story"></div>
-          <div class="prop-key" id="prop-key"></div>
-          <div class="graph-box" id="prop-graph"></div>
-          <div class="lanes" id="prop-lanes"></div>
-          <h3>All services <span class="muted small">ordered by expected impact</span></h3>
-          <div id="prop-table"></div>
-          <button class="btn small" id="prop-all" hidden>Show all services</button>
-          <div class="prop-score" id="prop-score"></div>
-          <p class="muted small" id="prop-note"></p>
-        </div>
-      </article>
+          <p id="demo-detail" class="demo-detail"></p>
+          <div id="demo-results"></div>
+        </section>
 
-      <div class="grid">
-        <article class="card" id="incident-card">
-          <header class="card-head">
-            <h2>Root cause analysis</h2>
-            <span class="muted" id="incident-id">No active incident</span>
-          </header>
-          <div id="incident-empty" class="empty">
-            <p>Start a replay to stream recorded incidents. For each one, the deep localiser ranks the services most likely to be the origin of the failure.</p>
-          </div>
-          <div id="incident-body" hidden>
-            <h3>Most likely origin</h3>
-            <div class="rank-cols">
-              <div><div class="sub">Deep localiser (LSTM + graph attention)</div><div id="rank-learned"></div></div>
-              <div><div class="sub">Largest metric deviation</div><div id="rank-shift"></div></div>
+        <!-- ======================= VIEW 1: OVERVIEW (Exact SnowUI Grid) ======================= -->
+        <section class="view active" id="view-console">
+          <div class="page-head">
+            <div class="page-title-row">
+              <h1>Overview</h1>
+              <span class="sev-pill" id="ih-sev">—</span>
+              <span class="page-subtitle" id="ih-title">Loading incident…</span>
+              <div class="eval-flags" id="ih-badges"></div>
             </div>
-            <h3 id="series-title">Telemetry</h3>
-            <div id="series" class="chart"></div>
-            <div class="truth-box" id="incident-truth" hidden></div>
+            <div class="page-meta">
+              <span class="meta-chip" id="ih-env">—</span>
+              <span class="meta-chip" id="prop-clock-top">+0 s</span>
+            </div>
           </div>
-        </article>
 
-        <article class="card" id="verdict-card">
-          <header class="card-head"><h2>Failure pattern match</h2><span class="muted" id="verdict-step"></span></header>
-          <div id="verdict-empty" class="empty"><p>The incident's signature is compared with every known failure pattern. Unfamiliar incidents are flagged as a new pattern instead of being forced into a known one.</p></div>
-          <div id="verdict-body" hidden>
-            <div class="verdict" id="verdict"></div>
-            <a class="jump" href="#propagation-card">View blast radius forecast ↑</a>
-            <div class="gauge" id="gauge"></div>
-            <h3>Similarity to known patterns</h3>
-            <div id="similar"></div>
-            <h3>Incident signature <span class="muted small">deviation of each metric from its normal level</span></h3>
-            <div id="fingerprint" class="fp-grid"></div>
+          <!-- Live Fleet Health (visible only in Live Stream mode) -->
+          <section class="block fleet live-only" aria-label="Live service health">
+            <div class="block-head">
+              <h3>Live Service Health</h3>
+              <span class="muted" id="health-sub">Press Start Stream to replay live telemetry.</span>
+            </div>
+            <div class="fleet-body">
+              <div class="tiles" id="tiles"></div>
+              <div class="chart" id="health-chart"></div>
+            </div>
+          </section>
+
+          <section class="block idle" id="idle-state" hidden>
+            <h3 id="idle-title">Ready to diagnose microservice incidents</h3>
+            <p class="muted" id="idle-text">Press Next Incident or switch to Live Stream in Settings.</p>
+          </section>
+
+          <div id="incident-workspace" hidden>
+            <!-- ROW 1: 4 SOFT PASTEL KPI CARDS (Exact SnowUI #EDEEFC / #E6F1FD) -->
+            <div class="kpi-row">
+              <article class="kpi-card tone-1">
+                <span class="kpi-label">Likely Root Cause</span>
+                <div class="kpi-bottom">
+                  <strong class="kpi-val" id="ih-root">—</strong>
+                  <span class="kpi-delta" id="ih-conf-delta">— ↗</span>
+                </div>
+              </article>
+              <article class="kpi-card tone-2">
+                <span class="kpi-label">Pattern Verdict</span>
+                <div class="kpi-bottom">
+                  <strong class="kpi-val" id="ih-diag">—</strong>
+                  <span class="kpi-delta" id="rv-score">—</span>
+                </div>
+              </article>
+              <article class="kpi-card tone-1">
+                <span class="kpi-label">Blast Radius</span>
+                <div class="kpi-bottom">
+                  <strong class="kpi-val" id="blast-kpi">—</strong>
+                  <span class="kpi-delta" id="blast-risk-delta">—</span>
+                </div>
+              </article>
+              <article class="kpi-card tone-2">
+                <span class="kpi-label">Pattern Library</span>
+                <div class="kpi-bottom">
+                  <strong class="kpi-val" id="lib-kpi">—</strong>
+                  <span class="kpi-delta" id="lib-delta">—</span>
+                </div>
+              </article>
+            </div>
+
+            <!-- ROW 2: 72% MAIN FEATURE CARD + 28% ROOT CAUSE RANKING (Exact SnowUI 662/261 ratio) -->
+            <div class="row-main">
+              <section class="block main-chart-block">
+                <div class="block-head inline-tabs">
+                  <div class="chart-tabs" role="tablist">
+                    <button type="button" class="ctab active" data-ctab="telemetry">Origin Telemetry</button>
+                    <button type="button" class="ctab" data-ctab="spread">Blast Radius Curve</button>
+                    <button type="button" class="ctab" data-ctab="topology">Topology Map</button>
+                  </div>
+                  <div class="chart-legend-inline">
+                    <span><i class="cdot ink"></i>Observed</span>
+                    <span><i class="cdot blue"></i>Forecast / Onset</span>
+                  </div>
+                </div>
+
+                <div class="cpane active" data-cpane="telemetry">
+                  <div class="sub-caption" id="series-title">Origin service metric around fault onset</div>
+                  <div class="chart" id="series"></div>
+                </div>
+                <div class="cpane" data-cpane="spread">
+                  <div class="sub-caption" id="blast-sub">Observed vs. PropagationNet 5-minute forecast</div>
+                  <div class="chart" id="blast-chart"></div>
+                </div>
+                <div class="cpane" data-cpane="topology">
+                  <div class="chain" id="prop-chain-mini"></div>
+                  <div class="graph-box compact" id="prop-graph-mini"></div>
+                </div>
+              </section>
+
+              <section class="block rank-block">
+                <div class="block-head">
+                  <h3>Root Cause Ranking</h3>
+                </div>
+                <p class="muted small-note" id="rank-basis"></p>
+                <div id="incident-empty" class="muted">Analyzing…</div>
+                <div id="incident-body" hidden>
+                  <div class="snow-bars" id="rank-learned"></div>
+                  <div class="divider"></div>
+                  <div class="sub-label">Metric Shift Baseline</div>
+                  <div class="snow-bars" id="rank-shift"></div>
+                  <div class="truth-box" id="incident-truth" hidden></div>
+                </div>
+              </section>
+            </div>
+
+            <!-- ROW 3: 50% TOP METRIC SHIFTS (SnowUI Column Chart) + 50% AI CONFIDENCE BREAKDOWN (SnowUI Donut) -->
+            <div class="row-half">
+              <section class="block">
+                <div class="block-head">
+                  <h3>Top Metric Shifts at Origin</h3>
+                  <span class="muted">log10 robust z</span>
+                </div>
+                <div class="chart" id="origin-columns"></div>
+              </section>
+
+              <section class="block">
+                <div class="block-head">
+                  <h3>AI Confidence Breakdown</h3>
+                  <span class="muted" id="ih-conf-sub">Evidence pillars</span>
+                </div>
+                <div class="donut-layout">
+                  <div class="donut-wrap" id="xai-donut"></div>
+                  <div class="donut-legend" id="xai-checks"></div>
+                </div>
+              </section>
+            </div>
+
+            <!-- ROW 4: FULL-WIDTH EXECUTIVE ACTION + 4 MULTI-MODAL EVIDENCE CARDS -->
+            <section class="block">
+              <div class="action-strip" id="exec-action-box">
+                <div>
+                  <span class="sub-label">Recommended Action</span>
+                  <p class="action-text" id="exec-action">—</p>
+                  <span class="muted" id="exec-action-sub"></span>
+                </div>
+                <div class="action-meta">
+                  <span class="sub-label">MTTR Est.</span>
+                  <b id="ih-ttd">—</b>
+                </div>
+              </div>
+              <div class="ev-grid">
+                <div class="ev-box"><span class="ev-tag metric">Metric Evidence</span><div id="ev-metric"></div></div>
+                <div class="ev-box"><span class="ev-tag log">Log Evidence</span><div id="ev-log"></div></div>
+                <div class="ev-box"><span class="ev-tag trace">Trace Evidence</span><div id="ev-trace"></div></div>
+                <div class="ev-box"><span class="ev-tag dep">Dependency Evidence</span><div id="ev-dep"></div></div>
+              </div>
+            </section>
           </div>
-        </article>
+        </section>
 
-        <article class="card" id="memory-card">
-          <header class="card-head"><h2>Pattern library</h2><span class="muted" id="memory-sub"></span></header>
-          <div id="map" class="chart map"></div>
-          <div class="legend" id="map-legend"></div>
-          <h3>Unclassified incident groups</h3>
-          <div id="candidates"><p class="muted small">Incidents that match no known pattern collect here. Once three or more look alike, they are proposed as a new pattern for review.</p></div>
-          <h3>Known patterns</h3>
-          <div id="types" class="type-list"></div>
-        </article>
-      </div>
+        <!-- ======================= VIEW 2: BLAST RADIUS & TOPOLOGY ======================= -->
+        <section class="view" id="view-blast">
+          <div class="page-head">
+            <div class="page-title-row">
+              <h1>Service Dependency &amp; Blast Radius</h1>
+              <span class="meta-chip" id="prop-clock">+0 s</span>
+            </div>
+            <div class="seg" role="group" aria-label="Layout">
+              <button type="button" data-pview="graph" class="active">Topology</button>
+              <button type="button" data-pview="list">By Hop</button>
+            </div>
+          </div>
 
+          <section class="block" id="propagation-card">
+            <div class="block-head">
+              <div>
+                <h3>Interactive Propagation Graph</h3>
+                <span class="muted" id="prop-sub">How the failure spreads across the microservice call graph</span>
+              </div>
+            </div>
+            <div id="prop-empty" class="muted">Open an incident to view the blast radius forecast.</div>
+            <div id="prop-body" hidden>
+              <div class="chain" id="prop-chain"></div>
+              <div class="map-toolbar">
+                <button class="btn primary sm" id="prop-play" type="button">Replay Spread</button>
+                <input type="range" id="prop-time" min="0" max="300" step="10" value="0" aria-label="Seconds since failure onset">
+                <label class="check"><input type="checkbox" id="prop-live"> <span>Live 10s update</span></label>
+              </div>
+              <div class="prop-key" id="prop-key"></div>
+              <div class="graph-box" id="prop-graph"></div>
+              <div class="lanes" id="prop-lanes" hidden></div>
+              <div class="prop-story" id="prop-story"></div>
+              <div class="prop-score" id="prop-score"></div>
+              <p class="footnote" id="prop-note"></p>
+            </div>
+          </section>
 
-      <article class="card">
-        <header class="card-head"><h2>Incident history</h2><span class="muted small">this replay, oldest first</span></header>
-        <div id="timeline" class="timeline"><span class="muted small">No incidents yet.</span></div>
-      </article>
-    </section>
+          <section class="block">
+            <div class="block-head">
+              <h3>All Monitored Services · Impact Forecast</h3>
+              <button class="btn sm" id="prop-all" type="button" hidden>Show all services</button>
+            </div>
+            <div id="prop-table"></div>
+          </section>
+        </section>
 
-    <!-- ======================= MODEL INSIGHTS ======================= -->
-    <section class="view" id="view-evidence">
-      <div class="intro">
-        <h1>Model insights</h1>
-        <p>How well the models behind Mem-RCA work, measured on RCAEval, a public benchmark of 735 recorded incidents in three microservice applications. RE2 was used to build the models, so its numbers are optimistic. RE1 and RE3 were held out and tested once, under rules written down in advance.</p>
-      </div>
-      <h2 class="section-title">Performance at a glance</h2>
-      <div class="bignums" id="bignums"><p class="muted">Loading…</p></div>
-      <h2 class="section-title">Detailed results</h2>
-      <div class="evidence" id="evidence"></div>
-      <h2 class="section-title">Architecture</h2>
-      <div class="pipeline" id="pipeline"></div>
-      <div class="contrib">
-        <div class="card"><b>Deep localiser</b><p>Per-service LSTM encoders read 30-second metric windows; directed graph attention passes evidence along the observed call graph; a root head ranks services. Trained on known incidents only.</p></div>
-        <div class="card"><b>Pattern memory</b><p>Each incident becomes a signature centred on its origin service. Nearest-neighbour similarity decides known vs. new; the threshold is set on validation data so 95 % of known incidents are accepted.</p></div>
-        <div class="card"><b>Pattern discovery</b><p>Unclassified incidents are clustered (HDBSCAN). An engineer names a group and it becomes a new pattern immediately, with no retraining.</p></div>
-        <div class="card"><b>Blast radius forecast</b><p>PropagationNet, a graph neural network with a discrete-time hazard head, estimates for every service the chance and time of impact, and updates every 10 seconds.</p></div>
-      </div>
-    </section>
-  </main>
+        <!-- ======================= VIEW 3: PATTERN MEMORY & ENROLLMENT ======================= -->
+        <section class="view" id="view-memory">
+          <div class="page-head">
+            <div class="page-title-row">
+              <h1>Incident Pattern Memory</h1>
+              <span class="muted" id="memory-sub">Open-world fault recognition &amp; zero-retraining enrollment</span>
+            </div>
+          </div>
+
+          <div class="row-main">
+            <section class="block">
+              <div class="block-head">
+                <h3>Memory Embedding Space (PCA)</h3>
+                <span class="muted">Stored incidents, prototypes &amp; unclassified buffer</span>
+              </div>
+              <div id="map" class="chart map"></div>
+              <div class="legend" id="map-legend"></div>
+              <div class="divider"></div>
+              <div class="sub-label">Session Coverage</div>
+              <div class="coverage" id="kpis"></div>
+              <div class="timeline" id="timeline"></div>
+            </section>
+
+            <section class="block">
+              <div id="verdict-empty" class="muted">Select an incident to inspect pattern similarity.</div>
+              <div id="verdict-body" hidden>
+                <div class="verdict" id="verdict"></div>
+                <div class="gauge" id="gauge"></div>
+                <div class="sub-label">Similarity per Known Class</div>
+                <div id="similar"></div>
+              </div>
+              <div class="divider"></div>
+              <div class="sub-label">Unclassified Clusters · Enroll Without Retraining</div>
+              <div id="candidates"></div>
+              <div class="divider"></div>
+              <div class="sub-label">Known Failure Classes</div>
+              <div id="types" class="type-list"></div>
+              <div class="divider"></div>
+              <div class="sub-label">Closest Historical Incidents</div>
+              <div class="history" id="xai-history"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ======================= VIEW 4: ALL TELEMETRY ======================= -->
+        <section class="view" id="view-telemetry">
+          <div class="page-head">
+            <div class="page-title-row">
+              <h1>Observability Telemetry</h1>
+              <span class="muted">Metrics, logs, distributed traces, and dependencies</span>
+            </div>
+            <div class="seg" role="tablist">
+              <button type="button" class="active" data-obs="metrics">All Metrics</button>
+              <button type="button" data-obs="logs">Logs</button>
+              <button type="button" data-obs="traces">Traces</button>
+              <button type="button" data-obs="deps">Dependencies</button>
+              <button type="button" data-obs="ai">Engine Log</button>
+            </div>
+          </div>
+
+          <section class="block">
+            <div class="obs-pane active" data-pane="metrics">
+              <div class="sub-label">All Origin Metrics · Click any card to plot on Overview</div>
+              <div class="metric-strip" id="metric-cards"></div>
+              <div class="divider"></div>
+              <div class="sub-label">Root-Anchored Incident Signature</div>
+              <div class="fp-grid" id="fingerprint"></div>
+              <div class="divider"></div>
+              <div class="sub-label">Fleet Metric Anomaly Matrix · All Services × All Metrics (log10 robust z)</div>
+              <div class="matrix-wrap" id="service-matrix"></div>
+            </div>
+            <div class="obs-pane" data-pane="logs"><div id="obs-logs"></div></div>
+            <div class="obs-pane" data-pane="traces"><div id="obs-traces"></div></div>
+            <div class="obs-pane" data-pane="deps"><div id="obs-deps"></div></div>
+            <div class="obs-pane" data-pane="ai"><ol class="feed" id="feed"><li class="muted">No live stream events yet.</li></ol></div>
+          </section>
+        </section>
+
+        <!-- ======================= VIEW 5: BENCHMARKS ======================= -->
+        <section class="view" id="view-evidence">
+          <div class="page-head">
+            <div class="page-title-row">
+              <h1>Benchmarks &amp; Architecture</h1>
+              <span class="muted">735 recorded microservice incidents across RCAEval RE1, RE2, RE3</span>
+            </div>
+          </div>
+          <div class="bignums" id="bignums"><p class="muted">Loading…</p></div>
+          <section class="block">
+            <div class="block-head"><h3>End-to-End Pipeline</h3></div>
+            <div class="pipeline" id="pipeline"></div>
+          </section>
+          <div class="evidence" id="evidence"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- ======================= RIGHT SIDEBAR (280px · SnowUI) ======================= -->
+    <aside class="rightbar" id="right-sidebar" aria-label="Incident feed and impacted services">
+      <section class="rb-section">
+        <h3 class="rb-title">Incident Alerts</h3>
+        <ul class="rb-notifs" id="rb-alerts"></ul>
+      </section>
+
+      <section class="rb-section">
+        <h3 class="rb-title">Forensic Timeline</h3>
+        <ol class="rb-activities" id="ftl"></ol>
+      </section>
+
+      <section class="rb-section">
+        <h3 class="rb-title">Impacted Services</h3>
+        <ul class="rb-contacts" id="blast-crit"></ul>
+      </section>
+    </aside>
+  </div>
 
   <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
   <script src="console.js"></script>

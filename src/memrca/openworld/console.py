@@ -46,6 +46,8 @@ class ConsoleSession:
         self.memory = IncidentMemory(*MEMORIES[memory_name]).fit(self.x[split == "train"], list(fault[split == "train"]))
         self.memory.calibrate(self.x[split == "validation"], keep_fraction=0.95)
         self.initial_types = list(self.memory.labels)
+        # every incident stored in memory, with the type it is stored under (grows when types are enrolled)
+        self.stored: list[tuple[int, str]] = [(int(i), str(fault[i])) for i in np.where(split == "train")[0]]
         # fixed 2-D map of the memory space (PCA of the stored incidents)
         z = self.memory._embed(self.x[split == "train"])
         self._centre = z.mean(axis=0)
@@ -99,6 +101,105 @@ class ConsoleSession:
         return {"metric": column, "t": (window.index - case.inject_time).astype(int).tolist(),
                 "v": window.round(5).tolist()}
 
+    def _all_series(self, i: int, service: str) -> list[dict]:
+        """Every recorded metric for the origin service with normal vs faulty stats and downsampled series."""
+        if self.raw_dir is None or not (self.raw_dir / str(self.d["case"][i]) / "metrics.parquet").is_file():
+            return []
+        case = load_case(self.raw_dir, str(self.d["case"][i]))
+        columns = metric_columns_by_service(case.metrics.columns).get(service, [])
+        services = [str(s) for s in self.d["services"]]
+        shift_row = np.nan_to_num(np.asarray(self.d["shift"][i][services.index(service)], dtype=float), nan=0.0) if service in services else np.zeros(len(METRIC_TYPES))
+        out = []
+        for col in columns:
+            raw_m = col.partition("_")[2]
+            mtype = METRIC_ALIASES.get(raw_m, raw_m)
+            s = case.metrics[col].astype(float)
+            win = s[(s.index >= case.inject_time - 240) & (s.index < case.inject_time + 240)].dropna()
+            if win.empty:
+                continue
+            before = win[win.index < case.inject_time]
+            after = win[win.index >= case.inject_time]
+            b_mean = float(before.mean()) if len(before) else None
+            a_mean = float(after.mean()) if len(after) else None
+            pct_chg = round(((a_mean - b_mean) / abs(b_mean)) * 100.0, 1) if (b_mean is not None and a_mean is not None and abs(b_mean) > 1e-9) else None
+            z = float(shift_row[METRIC_TYPES.index(mtype)]) if mtype in METRIC_TYPES else 0.0
+            step = max(1, len(win) // 160)
+            ds = win.iloc[::step]
+            out.append({
+                "metric": col, "type": mtype, "before": round(b_mean, 4) if b_mean is not None else None,
+                "after": round(a_mean, 4) if a_mean is not None else None, "pct_change": pct_chg,
+                "z": round(z, 3), "times": round(self._times_normal(z), 1),
+                "t": (ds.index - case.inject_time).astype(int).tolist(), "v": ds.round(5).tolist(),
+            })
+        out.sort(key=lambda r: -abs(r["z"]))
+        return out
+
+    def _service_matrix(self, i: int) -> list[dict]:
+        """Signed log-z shifts for every service across all metric types, ordered by peak shift."""
+        services = [str(s) for s in self.d["services"]]
+        shift = np.nan_to_num(np.asarray(self.d["shift"][i], dtype=float), nan=0.0)
+        peak = np.abs(shift).max(axis=1)
+        order = np.argsort(-peak)
+        return [{"service": services[j], "peak": round(float(peak[j]), 2),
+                 "values": np.round(shift[j], 2).tolist()} for j in order if peak[j] > 1e-6 or j == order[0]]
+
+    # ---------- explanations ----------
+    @staticmethod
+    def _times_normal(p: float) -> float:
+        """Profile entries are sign(z) * log10(1 + |z|); z is the shift in units of the normal spread."""
+        return float(np.sign(p) * (10 ** abs(p) - 1))
+
+    def _row(self, i: int, service: str | None) -> np.ndarray:
+        """Signed metric-shift row of one service of incident i (the largest-shift service if unknown)."""
+        services = [str(s) for s in self.d["services"]]
+        shift = np.nan_to_num(np.asarray(self.d["shift"][i], dtype=float), nan=0.0)
+        j = services.index(service) if service in services else int(np.abs(shift).max(axis=1).argmax())
+        return shift[j]
+
+    def _stored_root(self, i: int) -> str:
+        """Root of a stored (past, labelled) incident; for incidents whose root is not in the service list,
+        the service with the largest shift."""
+        services = [str(s) for s in self.d["services"]]
+        root = str(self.d["root"][i])
+        if root in services:
+            return root
+        shift = np.nan_to_num(np.abs(np.asarray(self.d["shift"][i], dtype=float)), nan=0.0)
+        return services[int(shift.max(axis=1).argmax())]
+
+    def _evidence(self, row: np.ndarray, top: int = 2) -> list[dict]:
+        order = np.argsort(-np.abs(row))[:top]
+        return [{"metric": METRIC_TYPES[k], "times": round(self._times_normal(row[k]), 1)} for k in order if abs(row[k]) > 1e-9]
+
+    def _neighbours(self, i: int, origin: str, k: int = 3) -> list[dict]:
+        """The k stored incidents closest to incident i in the memory's space (the memory made visible)."""
+        z = self.memory._embed(self.x[i][None, :])[0]
+        idx = np.array([s for s, _ in self.stored])
+        sims = self.memory._embed(self.x[idx]) @ z
+        here = self._row(i, origin)
+        out = []
+        for j in np.argsort(-sims)[:k]:
+            s, label = self.stored[int(j)]
+            root = self._stored_root(s)
+            row = self._row(s, root)
+            out.append({"case": str(self.d["case"][s]), "type": label, "similarity": round(float(sims[j]), 3),
+                        "root": root, "evidence": self._evidence(row, 1),
+                        "profile": np.round(row, 3).tolist(), "here": np.round(here, 3).tolist()})
+        return out
+
+    def _explain(self, i: int, origin: str, verdict: str, nearest: str) -> dict:
+        """Why the memory decided what it did, in terms an engineer can check: the origin's strongest
+        metric shifts, and how the same metrics usually behave at the root of the closest known pattern."""
+        here = self._row(i, origin)
+        members = [s for s, label in self.stored if label == nearest]
+        typical = np.median(np.stack([self._row(s, self._stored_root(s)) for s in members]), axis=0) if members else np.zeros_like(here)
+        if verdict == NOVEL:  # the metric that departs most from the closest pattern
+            gap = int(np.argmax(np.abs(here - typical)))
+        else:  # the metric both shift strongly, in the same direction: what they have in common
+            gap = int(np.argmax(np.where(np.sign(here) == np.sign(typical), np.minimum(np.abs(here), np.abs(typical)), -1)))
+        return {"origin": origin, "evidence": self._evidence(here, 2), "nearest": nearest, "novel": verdict == NOVEL,
+                "contrast": {"metric": METRIC_TYPES[gap], "here": round(self._times_normal(here[gap]), 1),
+                             "typical": round(self._times_normal(typical[gap]), 1), "stored": len(members)}}
+
     def _truth_correct(self, true_type: str, verdict: str) -> bool:
         """Right type (an enrolled name counts as the type most of its incidents had), or NOVEL
         when no type in memory stands for the incident's true type."""
@@ -123,14 +224,20 @@ class ConsoleSession:
         anchor = services[int(self.roots[self.root_source][i])] if self.root_source else None
         true_type = str(self.d["fault"][i])
         verdict = names[0]
+        ranking = self._ranking(i)
+        origin = anchor or (ranking.get("learned") or ranking["metric_shift"])[0]["service"]
+        nearest = self.memory.labels[int(np.argmax(sims))]
         record = {
             "step": self.position, "index": i, "case": str(self.d["case"][i]),
             "verdict": verdict, "familiarity": float(best[0]), "tau": self.memory.tau,
             "similar_types": sorted([{"type": t, "similarity": float(s)} for t, s in zip(self.memory.labels, sims)],
                                     key=lambda r: -r["similarity"]),
-            "anchor": anchor, "ranking": self._ranking(i), "segments": self._segments(i),
+            "anchor": anchor, "ranking": ranking, "segments": self._segments(i),
+            "explanation": self._explain(i, origin, verdict, nearest), "neighbours": self._neighbours(i, origin),
             "metric_types": METRIC_TYPES, "map": self._project(self.x[i][None, :])[0],
-            "series": self._series(i, anchor or self._ranking(i)["metric_shift"][0]["service"]),
+            "series": self._series(i, origin),
+            "all_series": self._all_series(i, origin),
+            "service_matrix": self._service_matrix(i),
             "truth": {"type": true_type, "root": str(self.d["root"][i]),
                       "known_at_start": true_type in self.initial_types,
                       "correct": self._truth_correct(true_type, verdict)},
@@ -176,6 +283,7 @@ class ConsoleSession:
         candidate = next(c for c in self.candidates if c["id"] == candidate_id)
         name = name.strip() or f"new-type-{len(self.enrolled) + 1}"
         self.memory.enrol(name, self.x[candidate["indices"]])
+        self.stored += [(int(m), name) for m in candidate["indices"]]
         self.aliases[name] = candidate["truth_majority"]
         self.enrolled.append({"name": name, "size": candidate["size"], "at_step": self.position,
                               "truth_majority": candidate["truth_majority"]})
