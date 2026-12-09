@@ -83,6 +83,17 @@
 
         <div class="hdr-right">
           <select id="scenario" class="hdr-select" aria-label="Scenario"></select>
+          <div class="seg hdr-mode" role="group" aria-label="Replay mode">
+            <button type="button" data-mode="step" class="active" title="Open one recorded incident at a time">Explorer</button>
+            <button type="button" data-mode="live" title="Stream the recorded telemetry like a live monitoring dashboard">Live</button>
+          </div>
+          <label class="hdr-speed live-only" title="How fast the recorded telemetry is replayed">
+            <span>Speed</span>
+            <select id="speed" class="hdr-select" aria-label="Stream speed">
+              <option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="5">5×</option>
+              <option value="10" selected>10×</option><option value="20">20×</option><option value="30">30×</option><option value="60">60×</option>
+            </select>
+          </label>
           <button type="button" class="btn primary step-only" id="next" disabled>Next Incident</button>
           <button type="button" class="btn step-only" id="play" disabled>Auto</button>
           <button type="button" class="btn primary live-only" id="start">Start Stream</button>
@@ -111,10 +122,6 @@
               <button type="button" data-mode="live">Live Stream</button>
             </div>
           </div>
-          <label class="setting live-only">
-            <span class="s-label">Stream speed</span>
-            <select id="speed"><option value="5">5×</option><option value="10" selected>10×</option><option value="30">30×</option><option value="60">60×</option></select>
-          </label>
           <div class="setting">
             <span class="s-label">Ground truth</span>
             <label class="check"><input type="checkbox" id="truth"> <span>Evaluation mode (show actual labels)</span></label>

@@ -255,6 +255,10 @@ input[type="text"] { width: 100%; }
 .view { display: none; }
 .view.active { display: block; }
 .mode-step .live-only, .mode-live .step-only { display: none !important; }
+/* header: replay-mode switch and live speed */
+.hdr-mode { flex: none; }
+.hdr-speed { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--font); color: var(--ink-3); }
+.hdr-speed .hdr-select { width: 74px; padding: 0 8px; }
 
 .page-head {
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
