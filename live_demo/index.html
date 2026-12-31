@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mem-RCA · Live microservice lab</title>
+  <style>
+    :root { font-family: Inter, "Segoe UI", Arial, sans-serif; color: #172634; background: #edf3f5; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { background: #102634; color: white; padding: 21px max(28px, calc((100vw - 1250px)/2)); display: flex; justify-content: space-between; align-items: center; gap: 20px; }
+    header strong { font-size: 20px; letter-spacing: -.04em; }
+    header span { color: #9fb6c0; font-size: 13px; }
+    main { max-width: 1250px; margin: auto; padding: 30px 24px 60px; }
+    h1 { font-size: clamp(28px,4vw,43px); letter-spacing: -.055em; margin: 4px 0 9px; }
+    h2 { font-size: 18px; margin: 0 0 18px; letter-spacing: -.02em; }
+    p { line-height: 1.5; }
+    .eyebrow { color: #087f80; text-transform: uppercase; font-size: 11px; letter-spacing: .16em; font-weight: 800; }
+    .intro { display: flex; justify-content: space-between; align-items: end; gap: 25px; margin-bottom: 25px; }
+    .intro p { color: #607481; margin: 0; max-width: 750px; }
+    .link { color: #0b6c72; font-weight: 700; white-space: nowrap; }
+    .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 17px; }
+    .panel { background: #fff; border: 1px solid #d8e3e7; border-radius: 16px; box-shadow: 0 8px 30px #163e4a0a; padding: 23px; }
+    .wide { grid-column: 1 / -1; }
+    .panel-sub { color: #637a86; font-size: 13px; margin: -10px 0 17px; }
+    .control { background: #103848; color: #fff; }
+    .control .panel-sub { color: #b2cbd3; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 21px; }
+    button { border: 0; border-radius: 9px; padding: 12px 15px; background: #fff; color: #173542; cursor: pointer; font: inherit; font-size: 13px; font-weight: 750; }
+    button:hover { filter: brightness(.95); }
+    button:disabled { opacity: .55; cursor: wait; }
+    button.danger { background: #f36658; color: #fff; }
+    button.warn { background: #ffd078; color: #513c13; }
+    button.success { background: #45ceb1; color: #0c433f; }
+    .statusline { font-size: 13px; color: #bfdae0; margin: 17px 0 0; min-height: 18px; }
+    .topology { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; min-height: 210px; }
+    .node { min-width: 125px; text-align: center; border: 1px solid #cfe0e5; background: #f7fafb; border-radius: 12px; padding: 17px 12px; transition: .2s; }
+    .node b { display: block; font-size: 14px; margin-bottom: 5px; }
+    .node small { color: #66808c; font-size: 11px; }
+    .node.down { border-color: #f5aaa1; background: #fff0ed; }
+    .node.root { border-color: #e55446; box-shadow: 0 0 0 3px #fbe1dd; }
+    .node.slow { border-color: #f1c36b; background: #fff9e9; }
+    .arrow { color: #829ba6; font-weight: 800; font-size: 20px; }
+    .branch { display: flex; flex-direction: column; gap: 8px; align-items: center; }
+    .badge { display: inline-block; border-radius: 99px; padding: 7px 11px; background: #e3f5ef; color: #08735e; font-size: 12px; font-weight: 800; }
+    .badge.alert { background: #ffe8e2; color: #ba3b2c; }
+    .diagnosis { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+    .stat { background: #f2f7f8; border-radius: 11px; padding: 17px; }
+    .stat .label { color: #6a808b; font-size: 12px; }
+    .stat strong { display: block; font-size: 25px; margin-top: 5px; letter-spacing: -.04em; }
+    .explain { color: #5c7280; font-size: 13px; margin: 17px 0 0; }
+    .chart { height: 205px; border: 1px solid #e0e9ec; border-radius: 10px; padding: 8px; background: repeating-linear-gradient(to bottom,#fff 0,#fff 49px,#e9f0f2 50px); }
+    svg { width: 100%; height: 100%; overflow: visible; }
+    .legend { display: flex; gap: 18px; font-size: 12px; color: #526c78; margin: 15px 0 0; }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { color: #6a7f88; text-align: left; font-weight: 600; }
+    th, td { border-bottom: 1px solid #ebf0f2; padding: 10px 7px; }
+    td:not(:first-child), th:not(:first-child) { text-align: right; }
+    .events { list-style: none; margin: 0; padding: 0; max-height: 225px; overflow: auto; }
+    .events li { border-left: 2px solid #82c7c5; padding: 9px 0 9px 13px; color: #3c5764; font-size: 13px; }
+    .events time { color: #8198a2; font-variant-numeric: tabular-nums; margin-right: 10px; }
+    .note { background: #e6f0f3; border-left: 4px solid #3d9f9f; border-radius: 5px; color: #33535f; padding: 13px 16px; font-size: 13px; margin-top: 18px; }
+    @media(max-width:850px) { .grid { grid-template-columns: 1fr; } .wide { grid-column: auto; } .intro { display: block; } .link { display: inline-block; margin-top: 12px; } .node { min-width: 105px; } }
+  </style>
+</head>
+<body>
+  <header><strong>Mem-RCA <span> / LIVE LAB</span></strong><span>Four separate HTTP services · locally generated requests</span></header>
+  <main>
+    <div class="intro">
+      <div><span class="eyebrow">Controlled failure experiment</span><h1>Break a service. Watch the system react.</h1><p>A real gateway receives continuous requests. Inject an inventory fault, inspect downstream effects, then recover it. Every chart below is measured from running service processes.</p></div>
+      <a class="link" href="http://127.0.0.1:8765/?view=evidence" target="_blank" rel="noopener">Open RCAEval benchmarks ↗</a>
+    </div>
+    <div class="grid">
+      <section class="panel control">
+        <h2>Fault controls</h2><p class="panel-sub">Inventory is the only service with an injection endpoint. Diagnosis reads telemetry counters, not this control value.</p>
+        <div id="fault-badge" class="badge">Healthy</div>
+        <div class="buttons"><button class="danger" data-mode="outage">Inject outage (HTTP 503)</button><button class="warn" data-mode="slow">Inject latency (+650 ms)</button><button class="success" data-mode="healthy">Recover service</button></div>
+        <p class="statusline" id="action-status">Traffic is running automatically.</p>
+      </section>
+      <section class="panel"><h2>Live diagnosis</h2><p class="panel-sub">Rule-based origin finder · no fault label is supplied to the detector</p><div class="diagnosis"><div class="stat"><span class="label">Likely origin</span><strong id="root">—</strong></div><div class="stat"><span class="label">Detection delay</span><strong id="delay">—</strong></div><div class="stat"><span class="label">Gateway requests</span><strong id="requests">0</strong></div><div class="stat"><span class="label">Failed requests</span><strong id="failed">0</strong></div></div><p class="explain">The detector looks for local issues reported by each service over the latest four samples. Dependency failures are shown separately.</p></section>
+      <section class="panel wide"><h2>Service dependency graph</h2><p class="panel-sub">Actual HTTP calls: Gateway calls Catalog and Checkout; Checkout calls Inventory.</p><div class="topology"><div class="node" id="node-gateway"><b>Gateway</b><small id="node-info-gateway">waiting</small></div><span class="arrow">→</span><div class="branch"><div class="node" id="node-catalog"><b>Catalog</b><small id="node-info-catalog">waiting</small></div><div class="node" id="node-checkout"><b>Checkout</b><small id="node-info-checkout">waiting</small></div></div><span class="arrow">→</span><div class="node" id="node-inventory"><b>Inventory</b><small id="node-info-inventory">waiting</small></div></div></section>
+      <section class="panel"><h2>Observed failures</h2><p class="panel-sub">5xx responses per second, sampled from service counters</p><div class="chart"><svg id="failure-chart" viewBox="0 0 600 180" preserveAspectRatio="none" aria-label="Live failure counts"></svg></div><div class="legend"><span><i class="dot" style="background:#cf564a"></i>Gateway</span><span><i class="dot" style="background:#e3a343"></i>Checkout</span><span><i class="dot" style="background:#147f86"></i>Inventory</span></div></section>
+      <section class="panel"><h2>Request latency</h2><p class="panel-sub">Average milliseconds per request, measured at each service</p><div class="chart"><svg id="latency-chart" viewBox="0 0 600 180" preserveAspectRatio="none" aria-label="Live latency"></svg></div><div class="legend"><span><i class="dot" style="background:#cf564a"></i>Gateway</span><span><i class="dot" style="background:#e3a343"></i>Checkout</span><span><i class="dot" style="background:#147f86"></i>Inventory</span></div></section>
+      <section class="panel"><h2>Latest service evidence</h2><table><thead><tr><th>Service</th><th>Requests</th><th>5xx</th><th>Local issues</th><th>Dependency failures</th><th>Avg ms</th></tr></thead><tbody id="metrics"></tbody></table></section>
+      <section class="panel"><h2>Event timeline</h2><ul class="events" id="events"></ul></section>
+    </div>
+    <div class="note"><b>Scope:</b> This is a genuine running-service failure lab with a transparent telemetry rule. The ANN/DL models and RCAEval benchmark scores belong to the separate recorded-data console; this lab does not claim those models generalise to a new synthetic app.</div>
+  </main>
+  <script>
+    const names = ['gateway','catalog','checkout','inventory'];
+    const colors = {gateway:'#cf564a',checkout:'#e3a343',inventory:'#147f86'};
+    const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    let state = null;
+    function chart(id, key) {
+      const svg = document.getElementById(id), rows = (state.history || []).slice(-60);
+      const max = Math.max(key === 'avg_ms' ? 800 : 4, ...rows.flatMap(r => Object.values(r.services).map(v => v[key] || 0)));
+      svg.innerHTML = Object.entries(colors).map(([name,color]) => {
+        const points = rows.map((r,i) => `${(i / Math.max(rows.length-1,1))*600},${175 - ((r.services[name]?.[key] || 0)/max)*165}`).join(' ');
+        return `<polyline fill="none" stroke="${color}" stroke-width="3" stroke-linejoin="round" points="${points}"/>`;
+      }).join('') + `<text x="6" y="18" fill="#76909b" font-size="12">${key === 'avg_ms' ? max+' ms' : max+' /s'}</text>`;
+    }
+    function render(s) {
+      state = s;
+      const badge = document.getElementById('fault-badge');
+      badge.textContent = s.fault_mode === 'healthy' ? 'Healthy' : s.fault_mode === 'slow' ? 'Latency injected' : 'Outage injected';
+      badge.className = 'badge' + (s.fault_mode === 'healthy' ? '' : ' alert');
+      document.getElementById('root').textContent = s.root ? s.root[0].toUpperCase()+s.root.slice(1) : 'None';
+      document.getElementById('delay').textContent = s.detection_delay_s == null ? '—' : `${s.detection_delay_s}s`;
+      document.getElementById('requests').textContent = s.traffic_total;
+      document.getElementById('failed').textContent = s.traffic_failed;
+      const latest = s.history.at(-1)?.services || {};
+      for (const name of names) {
+        const m = latest[name] || {};
+        const node = document.getElementById('node-'+name);
+        node.className = 'node' + (s.root === name ? ' root' : (s.affected[name] ? ' down' : (m.avg_ms > 300 ? ' slow' : '')));
+        document.getElementById('node-info-'+name).textContent = s.root === name ? 'LIKELY ORIGIN' : s.affected[name] ? 'downstream failure' : m.avg_ms > 300 ? 'slow response' : 'responding';
+      }
+      document.getElementById('metrics').innerHTML = names.map(name => { const m=latest[name]||{}; return `<tr><td>${esc(name)}</td><td>${m.requests||0}</td><td>${m.failures||0}</td><td>${m.local_issues||0}</td><td>${m.upstream_failures||0}</td><td>${m.avg_ms||0}</td></tr>`; }).join('');
+      document.getElementById('events').innerHTML = s.events.map(e => `<li><time>${esc(e.time)}</time>${esc(e.message)}</li>`).join('');
+      chart('failure-chart','failures'); chart('latency-chart','avg_ms');
+    }
+    async function poll() {
+      try { const r=await fetch('/api/state',{cache:'no-store'}); if(!r.ok) throw Error('Dashboard unavailable'); render(await r.json()); }
+      catch(e) { document.getElementById('action-status').textContent = e.message; }
+    }
+    document.querySelectorAll('button[data-mode]').forEach(button => button.addEventListener('click', async () => {
+      document.querySelectorAll('button[data-mode]').forEach(b => b.disabled=true);
+      try { const r=await fetch('/api/fault',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:button.dataset.mode})}); const body=await r.json(); if(!r.ok) throw Error(body.error); document.getElementById('action-status').textContent=`Inventory set to ${body.mode}. Watch the graph and counters.`; await poll(); }
+      catch(e) { document.getElementById('action-status').textContent=e.message; }
+      finally { document.querySelectorAll('button[data-mode]').forEach(b => b.disabled=false); }
+    }));
+    poll(); setInterval(poll,1000);
+  </script>
+</body>
+</html>
