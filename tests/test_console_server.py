@@ -4,13 +4,14 @@ from __future__ import annotations
 import http.client
 import json
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from serve_console import make_handler  # noqa: E402
+from serve_console import Catalogue, make_handler  # noqa: E402
 
 
 class StubSession:
@@ -64,6 +65,33 @@ class BadRequestTests(unittest.TestCase):
             self.assertEqual(status, 400, raw)
             self.assertTrue(body["error"])
         self.assertEqual(self.post("/api/session", b'{"scenario": "known"}')[0], 200)
+
+
+class PackagedEvidenceTests(unittest.TestCase):
+    def test_archived_figures_remain_visible_without_experiment_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = Catalogue(root, root).evidence()
+        self.assertTrue(evidence["archive_only"])
+        self.assertTrue(any(r["role"] == "E2 global_max" for r in evidence["re2_memrca"]))
+        self.assertTrue(any(r["system"] == "tt" for r in evidence["propagation_re3"]))
+
+    def test_empty_checkout_opens_benchmarks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Catalogue(root, root)))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                connection.request("GET", "/")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 302)
+                self.assertEqual(response.getheader("Location"), "/?view=evidence")
+                connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

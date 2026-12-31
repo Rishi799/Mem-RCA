@@ -145,7 +145,46 @@ class Catalogue:
                                .to_dict("records"))
         summary = PROJECT / "docs" / "figures" / "results_summary.json"  # written by scripts/make_figures.py
         if summary.exists():
-            out["hypotheses"] = json.loads(summary.read_text(encoding="utf-8")).get("re1_hypotheses")
+            archived = json.loads(summary.read_text(encoding="utf-8"))
+            # The figure summary is tracked, while full experiment CSVs are ignored by Git.
+            # Show archived values with their provenance when the CSVs are unavailable.
+            roles = {"Mem-RCA": "Mem-RCA", "anchor": "baseline anchor",
+                     "global max": "baseline global_max", "global mean": "baseline global_mean"}
+            for source, target in (("re1", "re1"), ("re2", "re2_memrca"), ("re3", "re3")):
+                if target in out or source not in archived:
+                    continue
+                rows = []
+                for method, systems in archived[source].items():
+                    for system, auroc in systems.items():
+                        role = ("E2 " + method.replace(" ", "_")) if source == "re2" and method != "Mem-RCA" else roles[method]
+                        row = {"system": system, "role": role, "auroc": auroc}
+                        if source == "re3" and method == "Mem-RCA":
+                            detail = archived.get("re3_detail", {}).get(system, {})
+                            row.update({"unseen_flagged_novel": detail.get("flagged"),
+                                        "known_accepted": detail.get("known_kept")})
+                        rows.append(row)
+                out[target] = rows
+                out["archive_only"] = True
+            if "service_holdout" not in out and "holdout" in archived:
+                methods = {"Learned localiser": "learned_head", "Shift, all services": "shift_all_services",
+                           "No telemetry": "no_telemetry_prior"}
+                out["service_holdout"] = [
+                    {"status": status, "method": methods[method], "system": system, "hit_at_1": score}
+                    for status, measures in archived["holdout"].items()
+                    for method, systems in measures.items() if method in methods
+                    for system, score in systems.items()
+                ]
+                out["archive_only"] = True
+            for suite in ("re2", "re3"):
+                key = f"propagation_{suite}"
+                if key not in out and key in archived:
+                    split = "rep-CV" if suite == "re2" else "RE3 (confirmatory)"
+                    out[key] = [
+                        {"split": split, "method": method, "system": system, **scores}
+                        for method, systems in archived[key].items()
+                        for system, scores in systems.items()
+                    ]
+                    out["archive_only"] = True
         for suite in ("re2", "re3"):
             prop = table(e / "propagation_forecast" / f"forecast_summary_{suite}.csv")
             if prop is not None:
@@ -196,6 +235,15 @@ def make_handler(catalogue: Catalogue, max_sessions: int = 8):
 
         def do_GET(self) -> None:
             path = self.path.split("?")[0]
+            if path in ("/", "") and "?" not in self.path and not catalogue.scenarios():
+                # A clean checkout has packaged benchmark summaries but no playable cases.
+                # Open the useful read-only view instead of an empty incident dashboard.
+                self.send_response(302)
+                self.send_header("Location", "/?view=evidence")
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             if path == "/api/scenarios":
                 return self._json(catalogue.scenarios())
             if path == "/api/evidence":
