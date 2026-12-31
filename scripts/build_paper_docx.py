@@ -36,7 +36,7 @@ SYMBOLS = {r"\le": "≤", r"\leq": "≤", r"\ge": "≥", r"\geq": "≥", r"\ne":
            r"\cup": "∪", r"\setminus": "∖", r"\times": "×", r"\cdot": "·", r"\pm": "±", r"\approx": "≈",
            r"\top": "ᵀ", r"\star": "*", r"\ast": "*", r"\|": "‖", r"\infty": "∞", r"\sum": "Σ", r"\prod": "Π",
            r"\emptyset": "∅", r"\ldots": "…", r"\dots": "…", r"\gets": "←", r"\rightarrow": "→",
-           r"\triangleright": "▷", r"\mid": "|", r"\Vert": "‖", r"\colon": ":"}
+           r"\triangleright": "▷", r"\sim": "∼", r"\mid": "|", r"\Vert": "‖", r"\colon": ":"}
 SUPERS = str.maketrans("0123456789-+", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺")
 
 
@@ -70,6 +70,8 @@ def strip_cmd(s: str, cmd: str, keep: bool = True) -> str:
 
 
 def math_to_text(m: str) -> str:
+    # \\x01..\\x02 = subscript, \\x03..\\x02 = superscript, \\x04 / \\x05 = literal braces
+    m = m.replace(r"\{", "\x04").replace(r"\}", "\x05")
     m = m.replace(r"\,", " ").replace(r"\!", "").replace(r"\;", " ").replace(r"\qquad", " ").replace(r"\quad", " ")
     m = re.sub(r"\\hat\s*\{?(\w)\}?",lambda g: g.group(1) + "\u0302", m)
     for k in sorted(SYMBOLS, key=len, reverse=True):
@@ -79,6 +81,7 @@ def math_to_text(m: str) -> str:
     for c in ("mathbf", "mathrm", "boldsymbol", "operatorname", "text", "mathcal", "emph", "textsc", "mathbb"):
         m = strip_cmd(m, c)
     m = re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", m)
+    m = re.sub(r"\\frac(\d)(\d)", r"\1/\2", m)
     m = re.sub(r"\\tfrac(\d)(\w)", r"\1/\2", m)
     m = m.replace(r"\novel", "NOVEL").replace(r"\big", "").replace(r"\Big", "")
     for k in sorted(SYMBOLS, key=len, reverse=True):
@@ -87,10 +90,11 @@ def math_to_text(m: str) -> str:
         m = re.sub(r"\\" + k + r"(?![A-Za-z])", v, m)
     m = re.sub(r"\^\{([0-9+-]+)\}", lambda g: g.group(1).translate(SUPERS), m)
     m = re.sub(r"\^([0-9])", lambda g: g.group(1).translate(SUPERS), m)
-    m = re.sub(r"\^\{(\w+)\}", r"^\1", m)
-    m = re.sub(r"_\{([^{}]*)\}", r"_\1", m)
+    m = re.sub(r"\^\{([^{}]*)\}|\^(\S)", lambda g: "\x03" + (g.group(1) or g.group(2)) + "\x02", m)
+    m = re.sub(r"_\{([^{}]*)\}|_(\S)", lambda g: "\x01" + (g.group(1) or g.group(2)) + "\x02", m)
     m = re.sub(r"\\(arg|max|min|log|exp|sign|med)", r"\1", m)
     m = m.replace("{", "").replace("}", "").replace("\\", "")
+    m = m.replace("\x04", "{").replace("\x05", "}").replace("-", "−").replace("ᵀ", "⊤")
     return m.strip()
 
 
@@ -102,7 +106,8 @@ def inline(text: str) -> list[tuple[str, str]]:
         text = re.sub(r"\\" + ref + r"\{[^}]*\}", "" if ref == "label" else "\x00R\x00", text)
     text = text.replace("{,}", ",")
     text = re.sub(r"\{\\scriptsize(\[[^\]]*\])\}", r"\1", text)
-    text = text.replace("~", " ").replace("--", "–").replace("``", "“").replace("''", "”")
+    text = text.replace("~", " ").replace("--", "–").replace("``", "“").replace("''", "”").replace("`", "‘").replace("'", "’")
+    text = text.replace(r"\{", "{").replace(r"\}", "}")
     text = text.replace(r"\%", "%").replace(r"\,", " ").replace(r"\&", "&").replace(r"\_", "_").replace(r"\ ", " ")
     text = text.replace(r"vs.\ ", "vs. ").replace(r"\novel{}", "NOVEL").replace(r"\novel", "NOVEL")
     text = text.replace(r"\IEEEPARstart{A}{}", "A").replace(r"\emph{et al.}", "et al.").replace("\\\\", " ")
@@ -167,17 +172,27 @@ class Builder:
     def fill(self, p, latex: str, size=None) -> None:
         latex = self.resolve(latex)
         for st, t in inline(latex):
-            r = p.add_run(t)
-            r.bold = st == "b"
-            r.italic = st == "i"
-            if size:
-                r.font.size = Pt(size)
+            script = None
+            for part in re.split("([\x01\x02\x03])", t):
+                if part in ("\x01", "\x02", "\x03"):
+                    script = {"\x01": "sub", "\x03": "sup"}.get(part)
+                    continue
+                if not part:
+                    continue
+                r = p.add_run(part)
+                r.bold = st == "b"
+                r.italic = st == "i"
+                if script:
+                    setattr(r.font, "subscript" if script == "sub" else "superscript", True)
+                if size:
+                    r.font.size = Pt(size)
 
     def resolve(self, s: str) -> str:
         def cite(m):
             keys = [k.strip() for k in m.group(1).split(",")]
             return "[" + ", ".join(str(self.cites.get(k, "?")) for k in keys) + "]"
         s = re.sub(r"\\cite\{([^}]*)\}", cite, s)
+        s = re.sub(r"\\eqref\{([^}]*)\}", lambda m: "(" + self.labels.get(m.group(1), "?") + ")", s)
         s = re.sub(r"\\ref\{([^}]*)\}", lambda m: self.labels.get(m.group(1), "?"), s)
         s = re.sub(r"(Eq\.|Eqs\.)\s*", r"\1 ", s)
         return s
@@ -293,10 +308,16 @@ def to_roman(n: str) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tectonic", required=True)
+    ap.add_argument("--paper", default="paper_v2", help="folder under deliverables/ holding main.tex")
+    ap.add_argument("--out", default="Mem-RCA_paper_v2.docx")
+    ap.add_argument("--keywords-label", default="Index Terms")
     args = ap.parse_args()
+    global PAPER, BUILD
+    PAPER = ROOT / "deliverables" / args.paper
+    BUILD = PAPER / "docx_build"
     src = (PAPER / "main.tex").read_text(encoding="utf-8")
     pre = src.split("\\begin{document}")[0]
-    preamble = "\n".join(l for l in pre.splitlines()[1:] if not l.startswith("\\graphicspath") and "hyperref" not in l)
+    preamble = "\n".join(l for l in pre.splitlines()[1:] if not l.startswith("\\graphicspath") and "hyperref" not in l and "IEEEkeywordsname" not in l)
     cites, refs = bib_items(PAPER / "main.bbl")
     labels = labels_from_aux(PAPER / "main.aux")
     b = Builder(args.tectonic, preamble, cites, labels)
@@ -342,7 +363,7 @@ def main() -> None:
             continue
         if kind == "IEEEkeywords":
             p = b.doc.add_paragraph()
-            r = p.add_run("Index Terms—")
+            r = p.add_run(args.keywords_label + "—")
             r.bold = r.italic = True
             b.fill(p, content.strip(), size=9)
             # two-column body after the front matter
@@ -431,7 +452,7 @@ def main() -> None:
         if h.name.startswith("Heading"):
             h.font.name = "Times New Roman"
             h.font.color.rgb = None
-    out = PAPER / "Mem-RCA_paper_v2.docx"
+    out = PAPER / args.out
     b.doc.save(out)
     print(f"wrote {out}")
 

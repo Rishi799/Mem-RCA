@@ -31,16 +31,16 @@ const TIER1_KEYS = ["frontend", "checkout", "payment", "cart", "order", "preserv
 const TIER2_KEYS = ["currency", "catalog", "product", "shipping", "user", "route", "seat", "ticket", "price", "station", "train", "basic", "security", "recommend"];
 function serviceTier(name) {
   const n = normSvc(name);
-  if (TIER1_KEYS.some((k) => n.includes(k))) return { level: 1, cls: "t1", label: "TIER 1 · Customer-facing" };
-  if (TIER2_KEYS.some((k) => n.includes(k))) return { level: 2, cls: "t2", label: "TIER 2 · Core domain" };
-  return { level: 3, cls: "t3", label: "TIER 3 · Supporting" };
+  if (TIER1_KEYS.some((k) => n.includes(k))) return { level: 1, cls: "t1", label: "Tier 1, customer-facing (inferred from name)" };
+  if (TIER2_KEYS.some((k) => n.includes(k))) return { level: 2, cls: "t2", label: "Tier 2, core domain (inferred from name)" };
+  return { level: 3, cls: "t3", label: "Tier 3, supporting (inferred from name)" };
 }
 
 const app = {
   scenarios: [], state: null, incident: null, prop: null, forensics: null,
   timer: null, propTimer: null, showTruth: false, colors: new Map(), busy: false,
   propView: innerWidth < 600 ? "list" : "graph", propLive: false, propBase: 0, propAll: false,
-  mode: "live", live: null, focusSvc: null, selectedMetric: null,
+  mode: "live", live: null, focusSvc: null, selectedMetric: null, run: 0, pendingNext: null,
 };
 
 /* one replay session per browser tab */
@@ -56,13 +56,31 @@ const SESSION = (() => {
 
 async function api(path, body) {
   const headers = { "X-Session": SESSION };
-  const res = await fetch(path, body === undefined ? { headers } : {
-    method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(path, body === undefined ? { headers } : {
+      method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  } catch (_) {
+    throw new Error("The console server is not responding. Check that scripts/serve_console.py is still running, then try again.");
+  }
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) {
+    throw new Error(data.error === "start a scenario first" ? "The server was restarted, so this session has ended. Reload the page to start a new one." : data.error || res.statusText);
+  }
   return data;
 }
+/* a problem the user has to know about; cleared by the next thing that works */
+function notify(message) {
+  $("notice").hidden = !message;
+  $("notice").textContent = message || "";
+}
+/* how many times the normal spread a metric moved; beyond 1,000 the exact figure only says that normal was almost flat */
+const timesText = (x, sign = false) => {
+  const s = x < 0 ? "-" : sign && x > 0 ? "+" : "";
+  return Math.abs(x) >= 1000 ? `over ${s}1,000×` : `${s}${Math.abs(x)}×`;
+};
+const errPct = (v) => (v > 0 && v < 0.005 ? "<1%" : pct(v));
 
 function typeColor(type) {
   if (!app.colors.has(type)) {
@@ -178,12 +196,36 @@ function setIdleState(visible, title = "No active incident", text = "") {
   if (text) $("idle-text").innerHTML = text;
 }
 
+/* No incident is open: every panel that describes one goes back to its empty state, in all views and the right rail,
+   so nothing from the previous incident or system is left on screen. */
+function clearIncidentPanels() {
+  $("ih-id").textContent = "—";
+  $("ih-sev").className = "sev-pill"; $("ih-sev").textContent = "—";
+  $("ih-env").textContent = systemName();
+  $("ih-title").textContent = app.mode === "live" ? `Monitoring ${systemName()}` : "No incident open";
+  $("ih-badges").innerHTML = "";
+  ["ih-root", "ih-conf-delta", "ih-diag", "rv-score", "blast-kpi", "blast-risk-delta"].forEach((id) => { $(id).textContent = "—"; });
+  $("prop-clock-top").textContent = $("prop-clock").textContent = "+0 s";
+  $("prop-sub").textContent = "How the failure spreads across the microservice call graph";
+  $("prop-table").innerHTML = '<p class="muted">The forecast appears once an incident is diagnosed.</p>';
+  $("prop-all").hidden = true;
+  renderRightAlerts();
+  $("ftl").innerHTML = '<li class="muted">No events yet.</li>';
+  $("blast-crit").innerHTML = '<li class="muted">No services impacted.</li>';
+  $("xai-history").innerHTML = '<p class="muted">Shown once an incident is diagnosed.</p>';
+  ["metric-cards", "fingerprint", "service-matrix", "obs-logs", "obs-traces", "obs-deps"].forEach((id) => {
+    $(id).innerHTML = '<p class="muted">No incident open.</p>';
+  });
+}
+
 async function startScenario() {
   stopPlay();
+  app.run += 1;  // answers still on their way belong to the previous session
   app.busy = true;
   $("start").disabled = true;
   try {
-    const { state } = await api("/api/session", { scenario: $("scenario").value });
+    await app.pendingNext?.catch(() => {});
+    const { state } = await api("/api/session", { scenario: $("scenario").value, threshold: $("threshold").value });
     app.colors = new Map();
     state.types.forEach((t) => typeColor(t.type));
     app.state = state;
@@ -203,10 +245,12 @@ async function startScenario() {
     setStatus(`${app.mode === "live" ? "Monitoring" : "Ready"} · ${systemName()}`, "live");
     $("next").disabled = false; $("play").disabled = false;
     $("start").textContent = "Restart";
+    clearIncidentPanels();
     renderState();
+    notify("");
     return true;
   } catch (err) {
-    alert(err.message);
+    notify(err.message);
   } finally {
     app.busy = false;
     $("start").disabled = false;
@@ -216,8 +260,11 @@ async function startScenario() {
 async function nextIncident() {
   if (app.busy) return;
   app.busy = true;
+  const run = app.run;
   try {
-    const { incident, state } = await api("/api/next", {});
+    app.pendingNext = api("/api/next", {});
+    const { incident, state } = await app.pendingNext;
+    if (run !== app.run) return;
     app.state = state;
     if (!incident) {
       stopPlay();
@@ -231,11 +278,15 @@ async function nextIncident() {
       $("incident-workspace").hidden = false;
       renderIncident();
       await Promise.all([loadPropagation(), loadForensics(300)]);
+      if (run !== app.run) return;
       renderAllIncidentViews();
     }
     renderState();
+    notify("");
+  } catch (err) {
+    if (run === app.run) { stopPlay(); notify(err.message); }
   } finally {
-    app.busy = false;
+    if (run === app.run) app.busy = false;
   }
 }
 
@@ -252,10 +303,26 @@ function stopPlay() {
 }
 
 async function enrol(candidateId, name) {
-  const { state } = await api("/api/enrol", { candidate: candidateId, name });
+  const input = $(`name-${candidateId}`), typed = name.trim().toLowerCase();
+  const fail = (message) => {
+    const row = input.closest(".candidate");
+    row.querySelector(".field-error")?.remove();
+    row.insertAdjacentHTML("beforeend", `<p class="field-error" role="alert">${esc(message)}</p>`);
+    input.focus();
+  };
+  const same = app.state.types.find((t) => typed && [t.type, nice(t.type)].some((n) => n.toLowerCase() === typed));
+  if (same) return fail(`${nice(same.type)} is already in the pattern library. Choose another name.`);
+  let state;
+  try {
+    ({ state } = await api("/api/enrol", { candidate: candidateId, name }));
+  } catch (err) {
+    return fail(err.message);
+  }
   app.state = state;
   state.types.forEach((t) => typeColor(t.type));
   renderState();
+  renderKpiLibrary();
+  renderRightAlerts();
 }
 
 /* ======================= STATE & PATTERN LIBRARY ======================= */
@@ -303,7 +370,7 @@ function renderCandidates() {
   }
   box.innerHTML = s.candidates.map((c) => {
     const truth = app.showTruth ? ` · ground truth mostly <b>${esc(nice(c.truth_majority))}</b>` : "";
-    return `<div class="candidate"><div class="kicker">NEW FAILURE CLASS · UNDER EXPERT REVIEW</div>` +
+    return `<div class="candidate"><div class="kicker">New failure type, awaiting review</div>` +
       `<div style="font-weight:600;margin-top:4px">${c.size} similar unclassified incidents</div>` +
       `<div class="meta">Strongest origin signals: ${c.signature.map((m) => `<b>${esc(niceMetric(m))}</b>`).join(", ")}${truth}</div>` +
       `<div class="row"><input type="text" id="name-${c.id}" placeholder="Name failure class, e.g. ${esc(niceMetric(c.signature[0]))} saturation" aria-label="Name for the new failure class">` +
@@ -318,9 +385,9 @@ function renderCandidates() {
 function renderKpiLibrary() {
   const s = app.state;
   if (!s) return;
-  $("lib-kpi").textContent = `${s.types.length} classes`;
+  $("lib-kpi").textContent = `${s.types.length} types`;
   const cands = s.candidates.length;
-  $("lib-delta").textContent = cands ? `${cands} ready to enroll ↗` : `${s.buffer.length} novel buffered`;
+  $("lib-delta").textContent = cands ? `${cands} ready to enrol` : `${s.buffer.length} novel buffered`;
 }
 
 function renderTimeline() {
@@ -375,11 +442,11 @@ function renderMap() {
 
 /* ======================= FORENSICS (REAL LOGS & TRACES) ======================= */
 async function loadForensics(until_s = 300) {
-  try {
-    app.forensics = await api("/api/forensics", { until_s });
-  } catch (_) {
-    app.forensics = null;
-  }
+  const run = app.run;
+  let found = null;
+  try { found = await api("/api/forensics", { until_s }); } catch (_) { /* the panels say that nothing was recorded */ }
+  if (run !== app.run) return;
+  app.forensics = found;
   renderEvidenceCards();
   renderObservability();
   renderForensicTimeline();
@@ -396,13 +463,11 @@ function getIncidentSummary() {
   let conf = null, confSource = "largest metric deviation";
   if (learned && learned.length) {
     conf = (learned.find((r) => r.service === root) || learned[0]).score;
-    confSource = "LSTM + graph attention";
+    confSource = "localiser score (LSTM + graph attention)";
   } else if (shift.length >= 2) {
     const s0 = Math.max(0, shift[0].score), s1 = Math.max(0, shift[1].score);
     conf = s0 / Math.max(s0 + s1, 1e-6);
     confSource = "metric shift margin";
-  } else if (shift.length === 1) {
-    conf = 0.85;
   }
   let blast = null;
   if (app.prop && app.prop.case === inc.case) {
@@ -418,10 +483,10 @@ function getIncidentSummary() {
     blast = { t, nodes, others, hit, soon, maxRisk, tier1Count, tier2Count, totalCurrent: 1 + hit.length, totalPredicted: 1 + hit.length + soon.length };
   }
   const rootTier = serviceTier(root);
-  let sev = { code: "MEDIUM", cls: "medium" };
-  if (rootTier.level === 1 || (blast && (blast.tier1Count > 0 || blast.totalPredicted >= 4))) sev = { code: "CRITICAL", cls: "critical" };
-  else if (rootTier.level === 2 || novel || (blast && blast.totalPredicted >= 2)) sev = { code: "HIGH", cls: "high" };
-  else if (blast && blast.totalPredicted <= 1) sev = { code: "LOW", cls: "low" };
+  let sev = { code: "Medium", cls: "medium" };
+  if (rootTier.level === 1 || (blast && (blast.tier1Count > 0 || blast.totalPredicted >= 4))) sev = { code: "Critical", cls: "critical" };
+  else if (rootTier.level === 2 || novel || (blast && blast.totalPredicted >= 2)) sev = { code: "High", cls: "high" };
+  else if (blast && blast.totalPredicted <= 1) sev = { code: "Low", cls: "low" };
 
   return { inc, novel, root, conf, confSource, blast, rootTier, sev };
 }
@@ -539,10 +604,9 @@ function renderSituation() {
   $("ih-badges").innerHTML = flags.map(([c, t]) => `<span class="flag ${c}">${esc(t)}</span>`).join("");
 
   $("ih-root").textContent = shortName(root);
-  $("ih-conf-delta").textContent = `${conf !== null ? pct(conf) : "--"} conf ↗`;
-  $("ih-diag").textContent = novel ? "Novel Fault" : nice(inc.verdict);
-  $("rv-score").textContent = `sim ${fmt(inc.familiarity)} / τ ${fmt(inc.tau)}`;
-  $("ih-ttd").textContent = novel ? "15–20m" : (blast && blast.totalPredicted >= 4 ? "6–10m" : "3–5m");
+  $("ih-conf-delta").textContent = `${conf !== null ? pct(conf) : "--"} ${sum.confSource === "metric shift margin" ? "shift margin" : sum.confSource.startsWith("localiser") ? "localiser score" : ""}`;
+  $("ih-diag").textContent = novel ? "New failure type" : nice(inc.verdict);
+  $("rv-score").textContent = `similarity ${fmt(inc.familiarity)}, threshold ${fmt(inc.tau)}`;
   $("ih-conf-sub").textContent = confSource;
 }
 
@@ -562,11 +626,11 @@ function renderRightAlerts() {
   if (!sum) { box.innerHTML = '<li class="muted">No active alerts.</li>'; return; }
   const { inc, novel, root, conf, blast } = sum;
   const items = [
-    { cls: "crit", ico: "!", title: `Root cause: ${shortName(root)}`, sub: `${pct(conf)} confidence · ${incidentId(inc.step)}` },
-    { cls: novel ? "novel" : "", ico: novel ? "?" : "✓", title: novel ? "New failure class flagged" : `Matched: ${nice(inc.verdict)}`, sub: `Similarity ${fmt(inc.familiarity)} (τ ${fmt(inc.tau)})` },
+    { cls: "crit", ico: "!", title: `Root cause: ${shortName(root)}`, sub: `${incidentId(inc.step)}, ${conf !== null ? `${pct(conf)} ${sum.confSource.startsWith("localiser") ? "localiser score" : "shift margin"}` : "largest metric shift"}` },
+    { cls: novel ? "novel" : "", ico: novel ? "?" : "✓", title: novel ? "New failure type held for review" : `Matches ${nice(inc.verdict)}`, sub: `Similarity ${fmt(inc.familiarity)}, threshold ${fmt(inc.tau)}` },
   ];
   if (blast) {
-    items.push({ cls: "warn", ico: "↗", title: `${blast.totalCurrent} affected · ${blast.soon.length} at risk`, sub: blast.soon.length ? `Next: ${shortName(blast.soon[0].service)} ${eta(blast.soon[0], blast.t)}` : "Contained on call graph" });
+    items.push({ cls: "warn", ico: "!", title: `${blast.totalCurrent} affected, ${blast.soon.length} at risk`, sub: blast.soon.length ? `Next: ${shortName(blast.soon[0].service)} ${eta(blast.soon[0], blast.t)}` : "Contained on call graph" });
   }
   const cands = app.state?.candidates?.length || 0;
   if (cands) {
@@ -579,8 +643,8 @@ function renderBlastAnalytics() {
   const sum = getIncidentSummary();
   if (!sum || !sum.blast) {
     $("blast-sub").textContent = "No propagation forecast available";
-    $("blast-kpi").textContent = "1 svc";
-    $("blast-risk-delta").textContent = "contained";
+    $("blast-kpi").textContent = "1 service";
+    $("blast-risk-delta").textContent = "No spread forecast";
     $("blast-chart").innerHTML = '<p class="muted">No propagation forecast available for this incident.</p>';
     $("blast-crit").innerHTML = '<li class="muted">No downstream services impacted.</li>';
     return;
@@ -588,8 +652,8 @@ function renderBlastAnalytics() {
   const { blast } = sum;
   const P = app.prop;
   $("blast-sub").textContent = `At +${blast.t} s · ${P.horizon_s / 60} min forecast window`;
-  $("blast-kpi").textContent = `${blast.totalCurrent} → ${blast.totalPredicted}`;
-  $("blast-risk-delta").textContent = `${pct(blast.maxRisk)} risk ↗`;
+  $("blast-kpi").textContent = `${blast.totalCurrent} now, ${blast.totalPredicted} forecast`;
+  $("blast-risk-delta").textContent = `peak risk ${pct(blast.maxRisk)}`;
   $("prop-clock-top").textContent = `+${blast.t} s`;
 
   /* Current vs Forecast spread chart over 0..horizon_s */
@@ -665,7 +729,7 @@ function renderEvidenceCards() {
     pairs.forEach((p) => metricLines.push(`<div class="ev-line"><span>${esc(niceMetric(p.m))}</span><span>${p.v > 0 ? "+" : ""}${fmt(p.v, 2)} log-z</span></div>`));
   }
   $("ev-metric").innerHTML = ev.length
-    ? `<div class="ev-headline up">${ev[0].times > 0 ? "+" : ""}${ev[0].times}× ${esc(niceMetric(ev[0].metric))}</div>` +
+    ? `<div class="ev-headline up">${timesText(ev[0].times, true)} ${esc(niceMetric(ev[0].metric))}</div>` +
       `<div class="sub" style="margin-bottom:8px">Peak shift on ${esc(shortName(root))}</div>${metricLines.join("")}`
     : `<p class="ev-none">No metric shifts available.</p>`;
 
@@ -698,7 +762,7 @@ function renderEvidenceCards() {
       `<div class="ev-headline ${rootTr && rootTr.p95_after_ms > (rootTr.p95_before_ms || 0) * 1.25 ? "up" : ""}">${headline}</div>` +
       `<div class="sub" style="margin-bottom:8px">${rootTr ? esc(rootTr.service) : "Span telemetry across call graph"}</div>` +
       (rootTr ? `<div class="ev-line"><span>Root p95 latency</span><span>${fmt(rootTr.p95_before_ms, 1)} → ${fmt(rootTr.p95_after_ms, 1)} ms</span></div>` : "") +
-      (rootTr ? `<div class="ev-line"><span>Root span errors</span><span>${pct(rootTr.err_after)}</span></div>` : "") +
+      (rootTr ? `<div class="ev-line"><span>Root span errors</span><span>${errPct(rootTr.err_after)}</span></div>` : "") +
       (topOp ? `<div class="ev-line"><span>Slowest op</span><span>${esc(topOp.operation.split("/").pop().slice(0, 22))}</span></div>` : "");
   } else {
     $("ev-trace").innerHTML = `<p class="ev-none">No distributed traces recorded for this suite.</p>`;
@@ -725,39 +789,28 @@ function renderExplainability() {
   if (!sum) return;
   const { inc, root, conf, blast } = sum;
   const shift = inc.ranking.metric_shift || [];
-  const metricStrength = shift.length >= 2 ? shift[0].score / Math.max(shift[0].score + shift[1].score, 1e-6) : (shift.length ? 0.8 : 0);
-  const topoStrength = inc.ranking.learned ? conf : null;
-  const propStrength = blast ? (blast.hit.length + blast.soon.length > 0 ? Math.min(1, 0.55 + 0.1 * (blast.hit.length + blast.soon.length)) : 0.4) : null;
-  const patStrength = Math.max(0, Math.min(1, inc.familiarity));
-
-  const rawWeights = [
-    ["Metrics", metricStrength, "var(--c3)"],
-    ["Topology", topoStrength ?? 0, "var(--c1)"],
-    ["Propagation", propStrength ?? 0, "var(--c2)"],
-    ["Memory", patStrength, "var(--c4)"],
-  ];
-  const wSum = rawWeights.reduce((a, r) => a + Math.max(0.05, r[1]), 0) || 1;
-  const slices = rawWeights.map(([name, val, color]) => ({ name, color, pctVal: (100 * Math.max(0.05, val)) / wSum }));
-
-  /* SnowUI Donut Chart */
-  const dBox = $("xai-donut");
-  if (dBox) {
-    const R = 48, C = 2 * Math.PI * R;
-    const dSvg = svg(136, 136);
-    let offset = 0;
-    slices.forEach((s) => {
-      const len = (s.pctVal / 100) * C;
-      el("circle", {
-        cx: 68, cy: 68, r: R, fill: "none", stroke: s.color, "stroke-width": 20,
-        "stroke-dasharray": `${Math.max(1, len - 3).toFixed(1)} ${C.toFixed(1)}`,
-        "stroke-dashoffset": (-offset).toFixed(1), transform: "rotate(-90 68 68)",
-      }, dSvg);
-      offset += len;
-    });
-    dBox.replaceChildren(dSvg);
+  /* Measured signals behind the diagnosis: raw values only, no invented weighting */
+  const thr = inc.tau;
+  const rows = [];
+  if (shift.length) {
+    const s0 = shift[0], s1 = shift[1];
+    rows.push(["Largest metric shift", `${shortName(s0.service)} ${fmt(s0.score, 2)}`,
+      s1 ? `Next largest is ${shortName(s1.service)} at ${fmt(s1.score, 2)} (log10 robust z).` : "Only one service moved (log10 robust z).", "neutral"]);
   }
-  $("xai-checks").innerHTML = slices.map((s) =>
-    `<div class="dleg-row"><span class="dleg-left"><i class="dleg-dot" style="background:${s.color}"></i>${s.name}</span><span class="dleg-val">${s.pctVal.toFixed(1)}%</span></div>`).join("");
+  if (inc.ranking.learned?.length) {
+    const l0 = inc.ranking.learned[0], l1 = inc.ranking.learned[1];
+    rows.push(["Localiser score", `${shortName(l0.service)} ${pct(l0.score)}`,
+      l1 ? `Runner-up ${shortName(l1.service)} at ${pct(l1.score)}.` : "No runner-up candidate.", "neutral"]);
+  }
+  const known = inc.familiarity >= thr;
+  rows.push(["Memory similarity", `${fmt(inc.familiarity)} vs ${fmt(thr)}`,
+    known ? "At or above the threshold, so it matches a stored failure type." : "Below the threshold, so it is held as a new failure type.", known ? "ok" : "novel"]);
+  if (blast) {
+    rows.push(["Spread so far", `${blast.hit.length} of ${blast.others.length} services`,
+      blast.soon.length ? `${blast.soon.length} more forecast within the window.` : "No further services forecast.", blast.hit.length ? "warn" : "ok"]);
+  }
+  $("xai-checks").innerHTML = rows.map(([k, v, why, tone]) =>
+    `<div class="sig-row"><div class="sig-k"><i class="sig-dot ${tone}"></i>${esc(k)}</div><div class="sig-v">${esc(v)}</div><div class="sig-why">${esc(why)}</div></div>`).join("");
 
   /* SnowUI Rounded Vertical Column Chart ("Traffic by Device" style) for Top Metric Shifts */
   const colBox = $("origin-columns");
@@ -765,7 +818,7 @@ function renderExplainability() {
   if (colBox && seg) {
     const rows = inc.metric_types.map((m, i) => ({ m, v: Math.abs(seg.values[i]), raw: seg.values[i] }))
       .sort((a, b) => b.v - a.v).slice(0, 6);
-    const palette = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c6)", "var(--c5)"];
+    const palette = ["var(--accent)"]; /* one series, one colour */
     const W = Math.max(300, colBox.clientWidth || 420), H = 196, L = 32, R = 10, T = 12, B = 28;
     const maxV = Math.max(1, ...rows.map((r) => r.v)) * 1.15;
     const y = (v) => T + (1 - v / maxV) * (H - T - B);
@@ -790,7 +843,7 @@ function renderExplainability() {
     const ev = n.evidence?.[0];
     return `<div class="hist"><b>${esc(nice(n.type))}</b>` +
       `<div><span class="sim">${fmt(n.similarity)}</span> similarity · ${esc(shortName(n.root))}</div>` +
-      `<div class="sub">${ev ? `${esc(niceMetric(ev.metric))} ${ev.times > 0 ? "+" : ""}${ev.times}× normal` : esc(n.case)}</div></div>`;
+      `<div class="sub">${ev ? `${esc(niceMetric(ev.metric))} ${timesText(ev.times, true)} normal` : esc(n.case)}</div></div>`;
   }).join("") : '<p class="sub">No historical matches available.</p>';
 }
 
@@ -802,9 +855,9 @@ function renderForensicTimeline() {
   const fmtRel = (s) => (app.mode === "live" && L?.tele) ? liveClock(s) : `+${Math.max(0, Math.round(s))} s`;
 
   const events = [];
-  events.push({ t: 0, kind: "root", title: `Fault onset at ${shortName(root)}`, detail: inc.explanation?.evidence?.[0] ? `${niceMetric(inc.explanation.evidence[0].metric)} shifted ${inc.explanation.evidence[0].times}× normal` : "Primary anomaly begins", causal: true });
+  events.push({ t: 0, kind: "root", title: `Fault onset at ${shortName(root)}`, detail: inc.explanation?.evidence?.[0] ? `${niceMetric(inc.explanation.evidence[0].metric)} shifted ${timesText(inc.explanation.evidence[0].times)} normal` : "Primary anomaly begins", causal: true });
 
-  if (app.mode === "live" && L?.tele?.detect_s !== null) {
+  if (app.mode === "live" && L?.tele && L.tele.detect_s !== null) {
     events.push({ t: L.tele.detect_s, kind: "alert", title: `${incidentId(inc.step)} alert opened`, detail: `First confirmed anomaly on ${L.first.length ? L.first.map(shortName).join(", ") : shortName(root)}`, causal: true });
   }
   if (app.forensics?.logs?.services) {
@@ -814,7 +867,7 @@ function renderForensicTimeline() {
   }
   if (app.forensics?.traces?.services) {
     app.forensics.traces.services.filter((s) => s.first_error_s !== null).sort((a, b) => a.first_error_s - b.first_error_s).slice(0, 2).forEach((s) => {
-      events.push({ t: s.first_error_s, kind: "trace", title: `Trace span errors on ${shortName(s.service)}`, detail: `${pct(s.err_after)} span error rate` });
+      events.push({ t: s.first_error_s, kind: "trace", title: `Trace span errors on ${shortName(s.service)}`, detail: `${errPct(s.err_after)} span error rate` });
     });
   }
   if (blast) {
@@ -847,7 +900,7 @@ function renderMetricExplorer() {
     cardsBox.innerHTML = list.map((m) => {
       const active = m.metric === app.selectedMetric;
       const cls = m.z > 0.25 ? "up" : m.z < -0.25 ? "down" : "";
-      const chg = m.pct_change !== null ? `${m.pct_change > 0 ? "+" : ""}${m.pct_change}%` : `${m.times > 0 ? "+" : ""}${m.times}×`;
+      const chg = m.pct_change !== null ? `${m.pct_change > 0 ? "+" : ""}${m.pct_change}%` : timesText(m.times, true);
       const fmtNum = (v) => (v === null ? "--" : Math.abs(v) >= 1000 ? v.toExponential(1) : Number(v.toPrecision(3)));
       return `<button type="button" class="mcard ${active ? "active" : ""}" data-metric-col="${esc(m.metric)}">` +
         `<div class="mcard-top"><span class="mcard-name">${esc(niceMetric(m.type))}</span><span class="mcard-z ${cls}">${m.z > 0 ? "+" : ""}${fmt(m.z, 2)} z</span></div>` +
@@ -950,13 +1003,13 @@ function renderObservability() {
         return `<tr class="${cls}"><td><button class="svc-link" data-focus-svc="${esc(r.service)}">${esc(r.service)}</button></td>` +
           `<td class="num">${fmt(r.rate_after, 1)}</td><td class="num">${fmt(r.p95_before_ms, 2)}</td><td class="num">${fmt(r.p95_after_ms, 2)}</td>` +
           `<td class="num ${ratio && ratio > 1.3 ? "delta-up" : ""}">${ratio ? `${fmt(ratio, 2)}×` : "--"}</td>` +
-          `<td class="num ${(r.err_after || 0) > (r.err_before || 0) ? "delta-up" : ""}">${pct(r.err_after)}</td></tr>`;
+          `<td class="num ${(r.err_after || 0) > (r.err_before || 0) ? "delta-up" : ""}">${errPct(r.err_after)}</td></tr>`;
       }).join("") + `</tbody></table>` +
       (tr.operations.length ? `<span class="micro">Most degraded traced operations</span>` +
         `<table><thead><tr><th>Service</th><th>Operation</th><th class="num">p95 before</th><th class="num">p95 after</th><th class="num">Ratio</th><th class="num">Err %</th></tr></thead><tbody>` +
         tr.operations.slice(0, 8).map((o) => `<tr><td>${esc(o.service)}</td><td><code>${esc(o.operation)}</code></td>` +
           `<td class="num">${fmt(o.p95_before_ms, 1)} ms</td><td class="num">${fmt(o.p95_after_ms, 1)} ms</td>` +
-          `<td class="num ${o.ratio && o.ratio > 1.3 ? "delta-up" : ""}">${o.ratio ? `${fmt(o.ratio, 2)}×` : "--"}</td><td class="num">${pct(o.err_after)}</td></tr>`).join("") + `</tbody></table>` : "");
+          `<td class="num ${o.ratio && o.ratio > 1.3 ? "delta-up" : ""}">${o.ratio ? `${fmt(o.ratio, 2)}×` : "--"}</td><td class="num">${errPct(o.err_after)}</td></tr>`).join("") + `</tbody></table>` : "");
   } else {
     $("obs-traces").innerHTML = '<p class="empty">No distributed trace spans recorded for this incident suite.</p>';
   }
@@ -978,11 +1031,11 @@ function renderVerdict(inc) {
   const novel = inc.verdict === "NOVEL";
   $("verdict").className = `verdict ${novel ? "novel" : "known"}`;
   $("verdict").innerHTML = novel
-    ? `<div class="kicker">NEW FAILURE CLASS</div>` +
-      `<div class="title">Unclassified Failure Pattern</div>` +
-      `<div class="detail">Best match similarity ${fmt(inc.familiarity)} is below validation threshold ${fmt(inc.tau)}. Held for expert clustering and zero-retraining enrollment.</div>` +
-      `<span class="review">Under Expert Review</span>`
-    : `<div class="kicker">KNOWN PATTERN MATCH</div>` +
+    ? `<div class="kicker">New failure type</div>` +
+      `<div class="title">Unclassified failure pattern</div>` +
+      `<div class="detail">Best match similarity ${fmt(inc.familiarity)} is below the ${inc.threshold === "balanced" ? "balanced" : "keep-95 %"} threshold ${fmt(inc.tau)}. Held for expert clustering and zero-retraining enrollment.</div>` +
+      `<span class="review">Awaiting engineer review</span>`
+    : `<div class="kicker">Matches a known type</div>` +
       `<div class="title">${esc(nice(inc.verdict))}</div>` +
       `<div class="detail">Matched stored pattern with similarity ${fmt(inc.familiarity)} (above threshold ${fmt(inc.tau)}).${inc.anchor ? ` Anchored on <b>${esc(inc.anchor)}</b>.` : ""}</div>`;
 
@@ -1067,9 +1120,13 @@ function lineChart(container, series) {
 
 /* ======================= PROPAGATION & DEPENDENCY MAP ======================= */
 async function loadPropagation() {
+  const run = app.run;
   try {
-    app.prop = await api("/api/propagation", {});
+    const forecast = await api("/api/propagation", {});
+    if (run !== app.run) return;
+    app.prop = forecast;
   } catch (err) {
+    if (run !== app.run) return;
     app.prop = null;
     $("prop-empty").hidden = false; $("prop-body").hidden = true;
     $("prop-empty").innerHTML = `<p class="sub">${esc(err.message)}</p>`;
@@ -1477,6 +1534,7 @@ async function startLive(guided = false) {
   $("feed").innerHTML = "";
   app.incident = null; app.prop = null; app.forensics = null;
   livePanels("No active incident. All services are within normal baselines.");
+  clearIncidentPanels();
   $("live-pause").disabled = false; $("live-skip").disabled = false;
   if (await loadRecording() && !guided) resumeLive();
 }
@@ -1501,7 +1559,14 @@ function stopLive() {
 async function loadRecording() {
   const L = app.live;
   L.loading = true;
-  const tele = await api("/api/live/peek", {});
+  let tele;
+  try {
+    tele = await api("/api/live/peek", {});
+  } catch (err) {
+    if (app.live === L) { stopLive(); L.done = true; $("live-pause").disabled = true; $("live-skip").disabled = true; notify(err.message); setStatus("Stream stopped", "alert"); }
+    return false;
+  }
+  if (app.live !== L) return false;
   L.loading = false;
   if (tele.done) {
     L.done = true;
@@ -1545,7 +1610,7 @@ function advanceLive() {
   if (!L.analysing && !L.analysed && L.tau >= L.analysisAt) {
     if (!L.opened) openIncident([]);
     L.analysing = true;
-    L.pending = analyseLive().catch((e) => { L.analysing = false; feedPush(`Analysis failed: ${esc(e.message)}`, "crit"); });
+    L.pending = analyseLive().catch((e) => { L.analysing = false; if (app.live !== L) return; stopLive(); L.done = true; $("live-pause").disabled = true; $("live-skip").disabled = true; feedPush(`Analysis failed: ${esc(e.message)}`, "crit"); notify(e.message); setStatus("Stream stopped", "alert"); });
   }
   if (L.analysed) followPropagation();
   if (L.analysed && !L.closed && L.tau >= L.endAt) closeIncident();
@@ -1563,6 +1628,8 @@ function openIncident(services) {
   setIdleState(false);
   $("incident-workspace").hidden = true;
   livePanels("Collecting telemetry for AI root cause analysis…");
+  clearIncidentPanels();
+  $("ih-id").textContent = incidentId(L.incStep);
   feedPush(`<b>${incidentId(L.incStep)}</b> opened: anomaly on ${services.length ? listNames(services) : "monitored services"}`, "crit");
   setStatus(`Incident open · ${incidentId(L.incStep)}`, "alert");
 }
@@ -1981,7 +2048,7 @@ document.querySelectorAll("[data-env-prefix]").forEach((btn) => btn.addEventList
     await startScenario();
     await nextIncident();
     if (app.prop) { $("prop-time").value = Math.min(60, Number($("prop-time").max)); renderPropagation(); renderAllIncidentViews(); }
-  }
+  } else await restartLive();
 }));
 $("toggle-left").addEventListener("click", () => $("shell").classList.toggle("hide-left"));
 $("toggle-right").addEventListener("click", () => $("shell").classList.toggle("hide-right"));
@@ -1990,13 +2057,22 @@ document.querySelectorAll("[data-obs]").forEach((btn) => btn.addEventListener("c
   document.querySelectorAll("[data-obs]").forEach((b) => b.classList.toggle("active", b.dataset.obs === key));
   document.querySelectorAll("[data-pane]").forEach((p) => p.classList.toggle("active", p.dataset.pane === key));
 }));
+/* Live mode: a new system or threshold starts a new session, so the stream restarts with it. */
+async function restartLive() {
+  const streaming = Boolean(app.live);
+  endDemo();
+  stopLive();
+  app.live = null;
+  if (await startScenario() && streaming) await startLive();
+}
+$("threshold").addEventListener("change", () => (app.mode === "live" ? restartLive() : startScenario()));
 $("scenario").addEventListener("change", async () => {
   describeScenario();
   if (app.mode === "step") {
     await startScenario();
     await nextIncident();
     if (app.prop) { $("prop-time").value = Math.min(60, Number($("prop-time").max)); renderPropagation(); renderAllIncidentViews(); }
-  }
+  } else await restartLive();
 });
 $("settings-toggle").addEventListener("click", () => {
   const drawer = $("settings-drawer");
