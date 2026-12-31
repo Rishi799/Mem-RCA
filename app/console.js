@@ -157,7 +157,20 @@ async function loadScenarios() {
   if (preferred) select.value = preferred.id;
   describeScenario();
   $("demo").disabled = !app.scenarios.some((s) => s.id === DEMO_SCENARIO);
-  if (!app.scenarios.length) $("scenario-desc").textContent = "No scenarios found: run the experiment scripts first (see README).";
+  if (!app.scenarios.length) showNoData();
+}
+
+/* a fresh clone has no data/ or experiments/ folder (both are ignored by Git): say so instead of showing an empty dashboard */
+function showNoData() {
+  $("scenario-desc").textContent = "No recorded incidents found.";
+  $("scenario").innerHTML = "<option>No data found</option>";
+  $("ih-title").textContent = "No recorded incidents found";
+  $("ih-id").textContent = "No data";
+  $("ih-sev").textContent = "No data";
+  $("ih-env").textContent = "Setup needed";
+  $("start").disabled = true;
+  setIdleState(true, "The console needs its data folders",
+    "GitHub holds only the code. Copy the <b>data</b> and <b>experiments</b> folders into the project folder, next to <b>app</b> and <b>src</b>, then restart the server and reload this page. The README explains how to get them.");
 }
 
 function describeConfig(config) {

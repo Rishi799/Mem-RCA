@@ -56,7 +56,13 @@ Full results, protocols and caveats:
 
 ## Quick start: the Mem-RCA console
 
-> **A fresh clone does not contain the data the console needs.** `data/` and `experiments/` are too large for Git. Until they exist, the console opens with an empty scenario list. Install the project ([Setup](#setup)), download the dataset and run the experiment scripts [below](#reproducing-the-open-world-experiments) first.
+> **A fresh clone does not contain the data the console needs.** `data/` and `experiments/` are too large for Git. Without them the console says "No recorded incidents found".
+
+1. Install the project and PyTorch ([Setup](#setup)). The CPU build is enough for the console: `python -m pip install torch`.
+2. Get the data in one of two ways:
+   - **Quick:** ask a team member for `Mem-RCA_console_data.zip` (about 280 MB) and extract it into the project folder, so that `data` and `experiments` sit next to `app` and `src`. It holds everything the console needs except the raw logs and traces, so those two Telemetry tabs stay empty.
+   - **Full:** download the dataset and run the experiment scripts [below](#reproducing-the-open-world-experiments).
+3. Start the server:
 
 ```powershell
 python scripts/serve_console.py
@@ -200,7 +206,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-PyTorch is optional for Phase 1 and required for Phase 2 LSTM training. Install a Windows/Python/CUDA-compatible build from the [official PyTorch installer](https://pytorch.org/get-started/locally/) on the training laptop. The correct command depends on the GPU, driver, and Python environment.
+PyTorch is optional for Phase 1 and required for the console and for training. Install a Windows/Python/CUDA-compatible build from the [official PyTorch installer](https://pytorch.org/get-started/locally/) on the training laptop. The correct command depends on the GPU, driver, and Python environment.
 
 ## Download and explore RE2
 

@@ -273,6 +273,9 @@ def main() -> None:
     args = ap.parse_args()
     catalogue = Catalogue(PROJECT / args.experiments, PROJECT / args.raw)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(catalogue))
+    if not catalogue.scenarios():
+        print("No recorded incidents found: copy the data/ and experiments/ folders into the project folder "
+              "(they are not in Git, see README), then restart.", flush=True)
     print(f"Mem-RCA console running at http://{args.host}:{args.port}  (Ctrl+C to stop)", flush=True)
     try:
         server.serve_forever()
