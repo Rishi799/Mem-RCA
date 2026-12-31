@@ -56,26 +56,43 @@ Full results, protocols and caveats:
 
 ## Quick start: the Mem-RCA console
 
+> **A fresh clone does not contain the data the console needs.** `data/` and `experiments/` are too large for Git. Until they exist, the console opens with an empty scenario list. Install the project ([Setup](#setup)), download the dataset and run the experiment scripts [below](#reproducing-the-open-world-experiments) first.
+
 ```powershell
 python scripts/serve_console.py
 ```
 
-Open <http://127.0.0.1:8765>, pick an environment and press **Start monitoring**. The console has two modes:
+Open <http://127.0.0.1:8765>. The first recorded incident loads by itself.
 
-- **Live monitoring** (default) streams each recorded incident's telemetry at 5–60× speed, like a monitoring dashboard. A **Service health** card shows every service as a tile, the anomaly level of the most anomalous service against the alert threshold, and an activity feed. The detector uses the normal period only, so nothing alerts before the fault; the incident opens by itself when the first service's anomaly is confirmed (onset + 5 s). Root cause and pattern appear once the 2-minute evidence window the models use has passed, and the blast radius then runs on the replay clock. After the 5-minute forecast window the incident closes and the next recording starts. **Skip ahead** jumps to the alert, the analysis or the end of the incident. Nothing on screen uses data after the replay clock.
-- **Step-through** opens one recorded incident at a time with **Next incident** (or **▶ Auto**).
+![Console overview: an incident flagged as a new failure type](docs/figures/console_overview.png)
 
-Every incident gets an ID (`INC-0001`, …) and a header with the three answers an on-call engineer needs: root cause, diagnosis (known pattern or new pattern) and blast radius. Below it:
+Choose the scenario and the novelty threshold in the header:
 
-- **Blast radius forecast**: a dependency graph of every service, with the faulty service in the centre and one ring per call hop. Solid links are calls seen in the traces. Dashed links are documented dependencies that the traces miss ([architecture.py](src/memrca/propagation/architecture.py)): the Online Boutique and Sock Shop architectures (RCAEval has no Sock Shop traces) and each Train Ticket database's owner service. These links are for drawing only; PropagationNet uses the traced graph. Services with no link sit in a band below the graph; if the origin itself has no link, the graph is centred on the best-connected service. Each service is coloured by its state (affected, expected with time and chance, predicted but not hit, possible, unlikely). The spread path is drawn along the links, labelled with the delay after the previous service. **Play** replays the five minutes after the fault (one 10-s step per 0.9 s) and pauses the live incident stream. By default the forecast stays fixed from the moment it was made, so the only changes on screen are services that really get affected; **Update forecast every 10 s** switches to the live forecast. A grouped list, a table of every service and a forecast check are below it;
-- **Root cause analysis**: the deep localiser's ranking of likely origins, next to the largest-metric-deviation ranking, and the origin's telemetry;
-- **Failure pattern match**: the incident signature, its similarity to each known pattern and the match threshold τ; an incident below τ is held as a new pattern instead of being forced into a known one;
-- **Pattern library**: a map of past incidents, the known patterns, and groups of unclassified incidents that can be named and turned into a new pattern with one click (no retraining);
-- **Incident history** for the replay.
+- **Balanced** (default) flags about two thirds of new failure types, but sends about a third of known incidents for review. This is an exploratory result; see [ACCURACY_IMPROVEMENTS.md](docs/ACCURACY_IMPROVEMENTS.md).
+- **Strict (95 %)** keeps about 95 % of known validation incidents, and misses more new types.
 
-**Evaluation mode** reveals the recorded ground truth and scores every decision (origin, pattern, forecast). The **Model insights** tab shows the benchmark results and the architecture.
+There are two modes:
 
-The console reads the outputs of the experiment scripts below, so run those first. Everything is recorded-data replay, not live telemetry.
+- **Explorer** (default) opens one recorded incident at a time with **Next incident**, or steps through them with **Auto**.
+- **Live** streams the recorded telemetry at 1× to 60× speed. Press **Start Monitoring** (**Restart** once a session is open). Nothing alerts before the fault: the incident opens when the first service's anomaly is confirmed (onset + 5 s). The root cause and failure type appear after the 2-minute evidence window. **Pause** stops the replay clock, and **Skip** jumps to the alert, the analysis or the end of the incident.
+
+The views in the left sidebar:
+
+| View | What it shows |
+|---|---|
+| **Overview** | Likely root cause, failure type with its similarity and threshold, affected services, root-cause ranking next to the metric-shift baseline, the evidence for the diagnosis and a suggested next step |
+| **Blast Radius** | The propagation graph, and the chance and time of impact for every service |
+| **Pattern Memory** | A map of stored incidents, similarity to each known type, the closest past incidents, and groups of unclassified incidents. Name a group and press **Enroll class** to store it as a new type, without retraining |
+| **Telemetry** | Metrics, logs, traces and dependencies of the incident, and the engine log |
+| **Benchmarks** | Results on RE1, RE2 and RE3, and how the pipeline works |
+
+![Blast radius: the fault spreading from productcatalog to its callers](docs/figures/console_blast_radius.png)
+
+In the propagation graph the faulty service is in the centre, with one ring per call hop. Solid links are calls seen in the traces. Dashed grey links are documented dependencies that the traces miss ([architecture.py](src/memrca/propagation/architecture.py)). They are for drawing only; PropagationNet uses the traced graph. **Replay spread** plays the five minutes after the fault. The forecast stays fixed from the moment it was made, unless **Live 10s update** is on.
+
+**Guided walkthrough** in the sidebar runs a short demo. **Evaluation mode** in the session settings shows the recorded ground truth next to each decision.
+
+Everything is a replay of recorded RCAEval incidents, not live telemetry from a running system.
 
 ## Reproducing the open-world experiments
 
