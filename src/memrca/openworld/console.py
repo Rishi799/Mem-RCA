@@ -11,6 +11,7 @@ experiments use.
 """
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -31,9 +32,20 @@ def _softmax(v: np.ndarray) -> np.ndarray:
     return e / e.sum()
 
 
+# threshold rules for the NOVEL decision: name -> description shown in the console
+THRESHOLDS = {"keep95": "keeps 95 % of known validation incidents (paper protocol)",
+              "balanced": "maximises balanced accuracy in a pseudo-open-set check on known types"}
+
+
+def majority(labels: list[str]) -> str:
+    """Most common label; a tie goes to the one seen first, so that every run scores the same."""
+    return Counter(labels).most_common(1)[0][0]
+
+
 class ConsoleSession:
     def __init__(self, d: dict, config: str, stream: np.ndarray, raw_dir: str | Path | None = None,
-                 title: str = "", min_cluster: int = 3, system: str = "") -> None:
+                 title: str = "", min_cluster: int = 3, system: str = "",
+                 threshold: str = "keep95") -> None:
         self.d, self.config, self.stream, self.title, self.system = d, config, np.asarray(stream), title, system
         self.last: dict | None = None
         self.raw_dir = Path(raw_dir) if raw_dir else None
@@ -44,7 +56,14 @@ class ConsoleSession:
         self.x = fingerprints(d, self.space, self.pooling, self.roots)
         split, fault = d["split"], d["fault"]
         self.memory = IncidentMemory(*MEMORIES[memory_name]).fit(self.x[split == "train"], list(fault[split == "train"]))
-        self.memory.calibrate(self.x[split == "validation"], keep_fraction=0.95)
+        if threshold not in THRESHOLDS:
+            raise ValueError(f"Unknown threshold rule {threshold!r}; choose from {list(THRESHOLDS)}")
+        self.threshold = threshold
+        if threshold == "balanced":
+            self.memory.calibrate_balanced(self.x[split == "train"], fault[split == "train"],
+                                           self.x[split == "validation"], fault[split == "validation"])
+        else:
+            self.memory.calibrate(self.x[split == "validation"], keep_fraction=0.95)
         self.initial_types = list(self.memory.labels)
         # every incident stored in memory, with the type it is stored under (grows when types are enrolled)
         self.stored: list[tuple[int, str]] = [(int(i), str(fault[i])) for i in np.where(split == "train")[0]]
@@ -229,7 +248,7 @@ class ConsoleSession:
         nearest = self.memory.labels[int(np.argmax(sims))]
         record = {
             "step": self.position, "index": i, "case": str(self.d["case"][i]),
-            "verdict": verdict, "familiarity": float(best[0]), "tau": self.memory.tau,
+            "verdict": verdict, "familiarity": float(best[0]), "tau": self.memory.tau, "threshold": self.threshold,
             "similar_types": sorted([{"type": t, "similarity": float(s)} for t, s in zip(self.memory.labels, sims)],
                                     key=lambda r: -r["similarity"]),
             "anchor": anchor, "ranking": ranking, "segments": self._segments(i),
@@ -253,7 +272,7 @@ class ConsoleSession:
         self.candidates = []
         if len(self.buffer) < self.min_cluster:
             return
-        labels = HDBSCAN(min_cluster_size=self.min_cluster).fit_predict(self.memory._embed(self.x[self.buffer]))
+        labels = HDBSCAN(min_cluster_size=self.min_cluster, copy=True).fit_predict(self.memory._embed(self.x[self.buffer]))
         for c in sorted(set(labels) - {-1}):
             members = [self.buffer[j] for j in np.where(labels == c)[0]]
             truth = [str(self.d["fault"][m]) for m in members]
@@ -264,7 +283,7 @@ class ConsoleSession:
             self.candidates.append({
                 "id": self._next_candidate_id, "members": [str(self.d["case"][m]) for m in members],
                 "indices": members, "size": len(members), "signature": top,
-                "truth_majority": max(set(truth), key=truth.count), "map": self._project(centre[None, :])[0],
+                "truth_majority": majority(truth), "map": self._project(centre[None, :])[0],
             })
             self._next_candidate_id += 1
 
@@ -281,7 +300,17 @@ class ConsoleSession:
 
     def enrol(self, candidate_id: int, name: str) -> dict:
         candidate = next(c for c in self.candidates if c["id"] == candidate_id)
-        name = name.strip() or f"new-type-{len(self.enrolled) + 1}"
+        taken = {label.casefold() for label in self.memory.labels}
+        name = name.strip()
+        if not name:
+            k = len(self.enrolled) + 1
+            while f"new-type-{k}" in taken:
+                k += 1
+            name = f"new-type-{k}"
+        if name.casefold() == NOVEL.casefold():
+            raise ValueError(f"{name!r} is reserved for incidents that match no type; choose another name")
+        if name.casefold() in taken:  # enrolling under it would replace the examples already stored
+            raise ValueError(f"{name!r} is already in the pattern library; choose another name")
         self.memory.enrol(name, self.x[candidate["indices"]])
         self.stored += [(int(m), name) for m in candidate["indices"]]
         self.aliases[name] = candidate["truth_majority"]
@@ -299,7 +328,7 @@ class ConsoleSession:
         types = [{"type": t, "stored": int(len(self.memory.examples[t])),
                   "enrolled": t not in self.initial_types} for t in self.memory.labels]
         return {
-            "title": self.title, "config": self.config, "tau": self.memory.tau,
+            "title": self.title, "config": self.config, "tau": self.memory.tau, "threshold": self.threshold,
             "position": self.position, "total": int(len(self.stream)),
             "kpis": {"processed": len(self.history), "recognised": sum(v != NOVEL for v in verdicts),
                      "novel": sum(v == NOVEL for v in verdicts), "enrolled": len(self.enrolled),

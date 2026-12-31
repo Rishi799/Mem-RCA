@@ -88,6 +88,41 @@ class IncidentMemory:
         self.tau = float(np.quantile(self.best_similarity(x_val), 1.0 - keep_fraction))
         return self.tau
 
+    def calibrate_balanced(self, x_train: np.ndarray, y_train, x_val: np.ndarray, y_val) -> float:
+        """tau from a pseudo-open-set check on known types only.
+
+        Each known type in turn plays the unseen type: a memory with the same scoring is fitted
+        on the other types' training incidents, and its familiarities are pooled for the other
+        types' validation incidents (known) and for every train/validation incident of the
+        left-out type (unseen). tau maximises balanced accuracy,
+        (unseen flagged + known kept) / 2, over the pooled scores. Compared with keep95 this
+        flags far more unseen failures at the cost of sending more known ones for review
+        (see docs/ACCURACY_IMPROVEMENTS.md). Falls back to keep95 with fewer than two types.
+        """
+        x_train, x_val = np.asarray(x_train, dtype=np.float64), np.asarray(x_val, dtype=np.float64)
+        y_train, y_val = np.asarray(y_train), np.asarray(y_val)
+        types = sorted(set(y_train))
+        if len(types) < 2:
+            return self.calibrate(x_val)
+        known, unseen = [], []
+        for t in types:
+            others = y_train != t
+            if len(set(y_train[others])) < 1:
+                continue
+            m = IncidentMemory(self.scoring, self.k).fit(x_train[others], list(y_train[others]))
+            if (y_val != t).any():
+                known.append(m.best_similarity(x_val[y_val != t]))
+            held = np.r_[x_train[~others].reshape(-1, x_train.shape[1]), x_val[y_val == t].reshape(-1, x_val.shape[1])]
+            if len(held):
+                unseen.append(m.best_similarity(held))
+        if not known or not unseen:
+            return self.calibrate(x_val)
+        known_f, unseen_f = np.concatenate(known), np.concatenate(unseen)
+        grid = np.unique(np.r_[known_f, unseen_f])
+        score = [((unseen_f < t).mean() + (known_f >= t).mean()) / 2 for t in grid]
+        self.tau = float(grid[int(np.argmax(score))])
+        return self.tau
+
     def predict(self, x: np.ndarray) -> tuple[list[str], np.ndarray]:
         """Known type or NOVEL for each incident, plus its familiarity score."""
         names = self.similarities(x).argmax(axis=1)

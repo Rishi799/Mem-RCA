@@ -95,7 +95,7 @@ class Catalogue:
                             "config": self.re3_configs[system]})
         return out
 
-    def session(self, scenario_id: str) -> ConsoleSession:
+    def session(self, scenario_id: str, threshold: str = "keep95") -> ConsoleSession:
         scenario = next(s for s in self.scenarios() if s["id"] == scenario_id)
         parts = scenario_id.split(":")
         if parts[0] == "re2":
@@ -113,7 +113,8 @@ class Catalogue:
         known = (d["split"] == "test") & (d["status"] == "known")
         unseen = (d["status"] == "unseen") & np.isin(d["split"], ["test", "test_extra"])
         stream = np.random.default_rng(7).permutation(np.where(known | unseen)[0])
-        return ConsoleSession(d, scenario["config"], stream, self.raw, title=scenario["title"], system=system)
+        return ConsoleSession(d, scenario["config"], stream, self.raw, title=scenario["title"], system=system,
+                              threshold=threshold)
 
     def evidence(self) -> dict:
         e = self.experiments
@@ -209,8 +210,12 @@ def make_handler(catalogue: Catalogue, max_sessions: int = 8):
             self._send(file.read_bytes(), CONTENT_TYPES.get(file.suffix, "application/octet-stream"))
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length) or b"{}")
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except ValueError:  # bad length, bad UTF-8 or bad JSON
+                return self._json({"error": "the request body is not valid JSON"}, 400)
+            if not isinstance(body, dict):
+                return self._json({"error": "the request body must be a JSON object"}, 400)
             if self.path == "/api/live/peek":
                 # telemetry of the recording the next incident comes from; its name (root, fault) stays on the server
                 with lock:
@@ -226,7 +231,7 @@ def make_handler(catalogue: Catalogue, max_sessions: int = 8):
                 with lock:
                     key = self._session_id()
                     if self.path == "/api/session":
-                        sessions[key] = catalogue.session(body["scenario"])
+                        sessions[key] = catalogue.session(body["scenario"], body.get("threshold", "keep95"))
                         sessions.move_to_end(key)
                         while len(sessions) > max_sessions:
                             sessions.popitem(last=False)
@@ -252,8 +257,8 @@ def make_handler(catalogue: Catalogue, max_sessions: int = 8):
                         return self._json(incident_forensics(catalogue.raw, context["case"], float(body.get("until_s", 300))))
                     if self.path == "/api/enrol":
                         return self._json({"state": session.enrol(int(body["candidate"]), str(body.get("name", "")))})
-            except (KeyError, StopIteration, ValueError) as exc:
-                return self._json({"error": str(exc)}, 400)
+            except (KeyError, StopIteration, TypeError, ValueError) as exc:
+                return self._json({"error": str(exc) or "no such candidate"}, 400)
             self._json({"error": "unknown endpoint"}, 404)
 
     return Handler

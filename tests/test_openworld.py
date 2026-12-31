@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from memrca.data.loader import Case
-from memrca.openworld.console import ConsoleSession
+from memrca.openworld.console import ConsoleSession, majority
 from memrca.openworld.fingerprint import METRIC_TYPES, metric_shift_profile, pool
 from memrca.openworld.incidents import cross_suite_incident_set, holdout_type_split, learned_root_logits
 from memrca.openworld.memory import NOVEL, IncidentMemory
@@ -67,6 +67,29 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(names, ["disk"])
 
 
+class BalancedThresholdTests(unittest.TestCase):
+    def test_balanced_threshold_flags_more_unseen_than_keep95(self) -> None:
+        rng = np.random.default_rng(0)
+        centres = {t: rng.normal(size=6) * 3 for t in ("a", "b", "c", "d")}
+        def draw(t, n):
+            return centres[t] + rng.normal(size=(n, 6)) * 1.2
+        x_tr = np.vstack([draw(t, 12) for t in "abc"]); y_tr = [t for t in "abc" for _ in range(12)]
+        x_va = np.vstack([draw(t, 6) for t in "abc"]); y_va = [t for t in "abc" for _ in range(6)]
+        unseen = draw("d", 40)
+        strict = IncidentMemory("knn", 3).fit(x_tr, y_tr)
+        strict.calibrate(x_va)
+        balanced = IncidentMemory("knn", 3).fit(x_tr, y_tr)
+        tau = balanced.calibrate_balanced(x_tr, y_tr, x_va, y_va)
+        self.assertTrue(np.isfinite(tau))
+        flagged = lambda m: np.mean([v == NOVEL for v in m.predict(unseen)[0]])  # noqa: E731
+        self.assertGreaterEqual(flagged(balanced), flagged(strict))
+
+    def test_single_type_falls_back_to_keep95(self) -> None:
+        x = np.random.default_rng(1).normal(size=(10, 4))
+        m = IncidentMemory().fit(x, ["a"] * 10)
+        self.assertAlmostEqual(m.calibrate_balanced(x, ["a"] * 10, x, ["a"] * 10), float(np.quantile(m.best_similarity(x), 0.05)))
+
+
 class ConsoleSessionTests(unittest.TestCase):
     def test_novel_incidents_are_grouped_and_enrolled(self) -> None:
         rng = np.random.default_rng(3)
@@ -93,11 +116,21 @@ class ConsoleSessionTests(unittest.TestCase):
             record = session.next_incident()
             self.assertEqual(record["verdict"], NOVEL)
         self.assertEqual(session.candidates[0]["truth_majority"], "disk")
+        stored = len(session.memory.examples["cpu"])
+        for name in ("cpu", " CPU ", "novel"):  # a taken name must not replace what is stored under it
+            with self.assertRaises(ValueError):
+                session.enrol(session.candidates[0]["id"], name)
+        self.assertEqual(len(session.memory.examples["cpu"]), stored)
         session.enrol(session.candidates[0]["id"], "disk-stress")
         record = session.next_incident()
         self.assertEqual(record["verdict"], "disk-stress")
         self.assertTrue(record["truth"]["correct"])
         self.assertEqual(session.state()["kpis"]["enrolled"], 1)
+
+    def test_tied_cluster_majority_does_not_depend_on_the_run(self) -> None:
+        self.assertEqual(majority(["mem", "cpu", "cpu", "mem"]), "mem")
+        self.assertEqual(majority(["cpu", "mem", "mem", "cpu"]), "cpu")
+        self.assertEqual(majority(["cpu", "mem", "mem"]), "mem")
 
 
 class IncidentSetTests(unittest.TestCase):

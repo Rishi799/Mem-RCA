@@ -111,7 +111,7 @@ def build_incident(case: Case, meta: dict, edges: pd.DataFrame, keep_trace: bool
         now = t0 + b * BIN
         recent = (times >= now - BIN) & (times < now)
         window = values[recent] if recent.any() else np.full((1, len(services)), np.nan)
-        level = np.nan_to_num(np.nanmax(window, axis=0) - thr, nan=0.0) if np.isfinite(window).any() else np.zeros(len(services))
+        level = np.nan_to_num(np.fmax.reduce(window, axis=0) - thr, nan=0.0) if np.isfinite(window).any() else np.zeros(len(services))
         above = np.nan_to_num(np.nanmean(window >= thr, axis=0), nan=0.0)
         hit = np.nan_to_num(confirmed <= now, nan=0.0).astype(float)
         dynamic[b, :, 0] = np.clip(level, -2, 3)
